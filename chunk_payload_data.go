@@ -55,11 +55,15 @@ type chunkPayloadData struct {
 	acked         bool
 	missIndicator uint32
 
-	// Partial-reliability parameters used only by sender
-	since        time.Time
-	nSent        uint32 // number of transmissions made for this chunk
-	_abandoned   bool
-	_allInflight bool // valid only with the first fragment
+	since time.Time // most recent transmission, for RTT and RACK
+	nSent uint32    // number of transmissions made for this chunk
+
+	// Sender state shared by the message, stored on the beginning fragment.
+	reliabilityValue uint32
+	firstSent        time.Time
+	reliabilityType  byte
+	_abandoned       bool
+	_allInflight     bool
 
 	// Retransmission flag set when T1-RTX timeout occurred and this
 	// chunk is still in the inflight queue
@@ -273,30 +277,23 @@ func (p *chunkPayloadData) String() string {
 	return fmt.Sprintf("%s\n%d", p.chunkHeader, p.tsn)
 }
 
-func (p *chunkPayloadData) abandoned() bool {
+func (p *chunkPayloadData) messageHead() *chunkPayloadData {
 	if p.head != nil {
-		return p.head._abandoned && p.head._allInflight
+		return p.head
 	}
 
-	return p._abandoned && p._allInflight
+	return p
 }
 
-func (p *chunkPayloadData) setAbandoned(abandoned bool) {
-	if p.head != nil {
-		p.head._abandoned = abandoned
+func (p *chunkPayloadData) abandoned() bool {
+	head := p.messageHead()
 
-		return
-	}
-	p._abandoned = abandoned
+	return head._abandoned && head._allInflight
 }
 
 func (p *chunkPayloadData) setAllInflight() {
 	if p.endingFragment {
-		if p.head != nil {
-			p.head._allInflight = true
-		} else {
-			p._allInflight = true
-		}
+		p.messageHead()._allInflight = true
 	}
 }
 
