@@ -6495,6 +6495,11 @@ func TestAssociation_Abort(t *testing.T) {
 	assert.ErrorContains(t, err, "(User Initiated Abort: 1234)")
 	assert.ErrorIs(t, err, ErrChunk)
 	assert.ErrorIs(t, err, ErrUserInitiatedAbort)
+
+	// a2 is already closed, Abort has nothing to wait for.
+	start := time.Now()
+	a2.Abort("5678")
+	assert.Less(t, time.Since(start), 200*time.Millisecond)
 }
 
 // clientContextConn signals when the handshake starts and can block deadline updates.
