@@ -368,6 +368,7 @@ type Association struct {
 	readLoopCloseCh      chan struct{}
 	awakeWriteLoopCh     chan struct{}
 	closeWriteLoopCh     chan struct{}
+	writeLoopCloseCh     chan struct{}
 	handshakeCompletedCh chan error
 
 	closeWriteLoopOnce sync.Once
@@ -870,6 +871,7 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 		readLoopCloseCh:         make(chan struct{}),
 		awakeWriteLoopCh:        make(chan struct{}, 1),
 		closeWriteLoopCh:        make(chan struct{}),
+		writeLoopCloseCh:        make(chan struct{}),
 		handshakeCompletedCh:    make(chan error),
 		cumulativeTSNAckPoint:   tsn - 1,
 		advancedPeerTSNAckPoint: tsn - 1,
@@ -1165,6 +1167,7 @@ func (a *Association) Abort(reason string) {
 	// (readLoop exit closes closeWriteLoopCh and can race the ABORT send).
 	select {
 	case <-a.abortSentCh:
+	case <-a.writeLoopCloseCh:
 	case <-time.After(flushTimeout):
 	}
 
@@ -1178,6 +1181,7 @@ func (a *Association) Abort(reason string) {
 	// Ensure ABORT write was at least attempted before returning (bounded).
 	select {
 	case <-a.abortSentCh:
+	case <-a.writeLoopCloseCh:
 	case <-time.After(flushTimeout):
 	}
 }
@@ -1252,6 +1256,7 @@ func (a *Association) readLoop() {
 func (a *Association) writeLoop() { // nolint:cyclop
 	a.log.Debugf("[%s] writeLoop entered", a.name)
 	defer a.log.Debugf("[%s] writeLoop exited", a.name)
+	defer close(a.writeLoopCloseCh)
 
 loop:
 	for {
