@@ -139,6 +139,23 @@ func TestTryMarshalUnmarshalZeroChecksum(t *testing.T) {
 	}
 }
 
+func TestPacketUnmarshalHeartbeatAck(t *testing.T) {
+	raw, err := (&packet{
+		sourcePort:      defaultSCTPSrcDstPort,
+		destinationPort: defaultSCTPSrcDstPort,
+		verificationTag: 1,
+		chunks: []chunk{&chunkHeartbeatAck{
+			params: []param{&paramHeartbeatInfo{heartbeatInformation: []byte{1, 2, 3, 4}}},
+		}},
+	}).marshal(true)
+	require.NoError(t, err)
+
+	pkt := &packet{}
+	require.NoError(t, pkt.unmarshal(true, raw))
+	require.Len(t, pkt.chunks, 1)
+	assert.IsType(t, &chunkHeartbeatAck{}, pkt.chunks[0])
+}
+
 func BenchmarkPacketGenerateChecksum(b *testing.B) {
 	var data [1024]byte
 

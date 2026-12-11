@@ -125,6 +125,8 @@ func (p *packet) unmarshal(requireChecksum bool, raw []byte) error { //nolint:cy
 			dataChunk = &chunkCookieAck{}
 		case ctHeartbeat:
 			dataChunk = &chunkHeartbeat{}
+		case ctHeartbeatAck:
+			dataChunk = &chunkHeartbeatAck{}
 		case ctPayloadData:
 			dataChunk = &chunkPayloadData{}
 		case ctIData:
