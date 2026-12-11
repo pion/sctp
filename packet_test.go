@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestPacketUnmarshal(t *testing.T) {
@@ -52,6 +53,23 @@ func TestPacketMarshal(t *testing.T) {
 			"Unmarshal/Marshaled header only packet did not match \nheaderOnly: % 02x \nheaderOnlyMarshaled % 02x",
 			headerOnly, headerOnlyMarshaled)
 	}
+}
+
+func TestPacketUnmarshalHeartbeatAck(t *testing.T) {
+	raw, err := (&packet{
+		sourcePort:      defaultSCTPSrcDstPort,
+		destinationPort: defaultSCTPSrcDstPort,
+		verificationTag: 1,
+		chunks: []chunk{&chunkHeartbeatAck{
+			params: []param{&paramHeartbeatInfo{heartbeatInformation: []byte{1, 2, 3, 4}}},
+		}},
+	}).marshal(true)
+	require.NoError(t, err)
+
+	pkt := &packet{}
+	require.NoError(t, pkt.unmarshal(true, raw))
+	require.Len(t, pkt.chunks, 1)
+	assert.IsType(t, &chunkHeartbeatAck{}, pkt.chunks[0])
 }
 
 func BenchmarkPacketGenerateChecksum(b *testing.B) {
