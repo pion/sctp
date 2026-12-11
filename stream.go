@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/pion/logging"
-	"github.com/pion/transport/v4/deadline"
+	"github.com/pion/transport/v5/deadline"
 )
 
 const (
@@ -57,13 +57,20 @@ var (
 )
 
 // Stream represents an SCTP stream.
+//
+// A Stream must not be copied. Keep the *Stream returned by
+// [Association.OpenStream] or [Association.AcceptStream].
 type Stream struct {
+	associationGeneration uint64
+
 	association         *Association
 	lock                sync.RWMutex
 	streamIdentifier    uint16
 	defaultPayloadType  PayloadProtocolIdentifier
 	reassemblyQueue     *reassemblyQueue
 	sequenceNumber      uint16
+	nextOrderedMID      uint32
+	nextUnorderedMID    uint32
 	readNotifier        *sync.Cond
 	readErr             error
 	readTimeoutCancel   chan struct{}
@@ -93,7 +100,7 @@ func (s *Stream) SetDefaultPayloadType(defaultPayloadType PayloadProtocolIdentif
 	atomic.StoreUint32((*uint32)(&s.defaultPayloadType), uint32(defaultPayloadType))
 }
 
-// SetReliabilityParams sets reliability parameters for this stream.
+// SetReliabilityParams sets ordering and reliability for outgoing messages on this stream.
 func (s *Stream) SetReliabilityParams(unordered bool, relType byte, relVal uint32) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
@@ -198,12 +205,16 @@ func (s *Stream) SetReadDeadline(deadline time.Time) error {
 	return nil
 }
 
-func (s *Stream) handleData(pd *chunkPayloadData) {
+func (s *Stream) handleData(pd *chunkPayloadData) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
 	var readable bool
-	if s.reassemblyQueue.push(pd) {
+	complete, err := s.reassemblyQueue.pushWithError(pd)
+	if err != nil {
+		return err
+	}
+	if complete {
 		readable = s.reassemblyQueue.isReadable()
 		s.log.Debugf("[%s] reassemblyQueue readable=%v", s.name, readable)
 		if readable {
@@ -212,49 +223,59 @@ func (s *Stream) handleData(pd *chunkPayloadData) {
 			s.log.Debugf("[%s] readNotifier.signal() done", s.name)
 		}
 	}
+
+	return nil
 }
 
 func (s *Stream) handleForwardTSNForOrdered(ssn uint16) {
-	var readable bool
+	s.lock.Lock()
+	s.reassemblyQueue.forwardTSNForOrdered(ssn)
+	readable := s.reassemblyQueue.isReadable()
+	s.lock.Unlock()
 
-	func() {
-		s.lock.Lock()
-		defer s.lock.Unlock()
-
-		if s.unordered {
-			return // unordered chunks are handled by handleForwardUnordered method
-		}
-
-		// Remove all chunks older than or equal to the new TSN from
-		// the reassemblyQueue.
-		s.reassemblyQueue.forwardTSNForOrdered(ssn)
-		readable = s.reassemblyQueue.isReadable()
-	}()
-
-	// Notify the reader asynchronously if there's a data chunk to read.
 	if readable {
 		s.readNotifier.Signal()
 	}
 }
 
 func (s *Stream) handleForwardTSNForUnordered(newCumulativeTSN uint32) {
+	s.lock.Lock()
+	s.reassemblyQueue.forwardTSNForUnordered(newCumulativeTSN)
+	readable := s.reassemblyQueue.isReadable()
+	s.lock.Unlock()
+
+	if readable {
+		s.readNotifier.Signal()
+	}
+}
+
+func (s *Stream) handleForwardTSNForOrderedMID(mid uint32) {
 	var readable bool
 
 	func() {
 		s.lock.Lock()
 		defer s.lock.Unlock()
 
-		if !s.unordered {
-			return // ordered chunks are handled by handleForwardTSNOrdered method
-		}
-
-		// Remove all chunks older than or equal to the new TSN from
-		// the reassemblyQueue.
-		s.reassemblyQueue.forwardTSNForUnordered(newCumulativeTSN)
+		s.reassemblyQueue.forwardTSNForOrderedMID(mid)
 		readable = s.reassemblyQueue.isReadable()
 	}()
 
-	// Notify the reader asynchronously if there's a data chunk to read.
+	if readable {
+		s.readNotifier.Signal()
+	}
+}
+
+func (s *Stream) handleForwardTSNForUnorderedMID(mid uint32) {
+	var readable bool
+
+	func() {
+		s.lock.Lock()
+		defer s.lock.Unlock()
+
+		s.reassemblyQueue.forwardTSNForUnorderedMID(mid)
+		readable = s.reassemblyQueue.isReadable()
+	}()
+
 	if readable {
 		s.readNotifier.Signal()
 	}
@@ -278,29 +299,42 @@ func (s *Stream) WriteSCTP(payload []byte, ppi PayloadProtocolIdentifier) (int, 
 		return 0, ErrStreamClosed
 	}
 
-	// the send could fail if the association is blocked for writing (timeout), it will left a hole
-	// in the stream sequence number space, so we need to lock the write to avoid concurrent send and decrement
-	// the sequence number in case of failure
-	if s.association.isBlockWrite() {
-		s.writeLock.Lock()
-	}
+	// The send can fail after packetize has taken a sequence number: on a blockWrite
+	// timeout, or when Close wins the race to the pending queue. rollbackWrite then
+	// gives the number back, which is only safe if no other write on this stream
+	// took a later one in the meantime, so writes are serialized in every mode.
+	s.writeLock.Lock()
 	chunks, unordered := s.packetize(payload, ppi)
 	n := len(payload)
-	err := s.association.sendPayloadData(s.writeDeadline, chunks)
+	err := s.association.sendPayloadData(s.writeDeadline.Context(), chunks)
 	if err != nil {
-		s.lock.Lock()
-		s.bufferedAmount -= uint64(n)
-		if !unordered {
-			s.sequenceNumber--
-		}
-		s.lock.Unlock()
+		s.rollbackWrite(chunks, unordered, uint64(len(payload)))
 		n = 0
 	}
-	if s.association.isBlockWrite() {
-		s.writeLock.Unlock()
-	}
+	s.writeLock.Unlock()
 
 	return n, err
+}
+
+// rollbackWrite only undoes counters if the write still belongs to this association generation.
+func (s *Stream) rollbackWrite(chunks []*chunkPayloadData, unordered bool, size uint64) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	// The restart discarded this write and reset the counters.
+	if len(chunks) > 0 && chunks[0].associationGeneration != s.associationGeneration {
+		return
+	}
+	s.bufferedAmount -= size
+	if len(chunks) > 0 && chunks[0].isIData() {
+		if unordered {
+			s.nextUnorderedMID--
+		} else {
+			s.nextOrderedMID--
+		}
+	} else if !unordered {
+		s.sequenceNumber--
+	}
 }
 
 // SetWriteDeadline sets the write deadline in an identical way to net.Conn,
@@ -321,7 +355,10 @@ func (s *Stream) SetDeadline(t time.Time) error {
 }
 
 func (s *Stream) packetize(raw []byte, ppi PayloadProtocolIdentifier) ([]*chunkPayloadData, bool) {
+	s.association.lock.RLock()
+	useInterleaving, maxPayloadSize := s.association.useInterleaving, s.association.maxPayloadSize
 	s.lock.Lock()
+	s.association.lock.RUnlock()
 	defer s.lock.Unlock()
 
 	offset := uint32(0)
@@ -332,10 +369,22 @@ func (s *Stream) packetize(raw []byte, ppi PayloadProtocolIdentifier) ([]*chunkP
 	//   ordered delivery and reliable transmission.
 	unordered := ppi != PayloadTypeWebRTCDCEP && s.unordered
 
+	var mid uint32
+	if useInterleaving {
+		if unordered {
+			mid = s.nextUnorderedMID
+			s.nextUnorderedMID++
+		} else {
+			mid = s.nextOrderedMID
+			s.nextOrderedMID++
+		}
+	}
+
 	var chunks []*chunkPayloadData
 	var head *chunkPayloadData
+	fsn := uint32(0)
 	for remaining != 0 {
-		fragmentSize := min32(s.association.maxPayloadSize, remaining)
+		fragmentSize := min32(maxPayloadSize, remaining)
 
 		// Copy the userdata since we'll have to store it until acked
 		// and the caller may re-use the buffer in the mean time
@@ -343,15 +392,24 @@ func (s *Stream) packetize(raw []byte, ppi PayloadProtocolIdentifier) ([]*chunkP
 		copy(userData, raw[offset:offset+fragmentSize])
 
 		chunk := &chunkPayloadData{
-			streamIdentifier:     s.streamIdentifier,
-			userData:             userData,
-			unordered:            unordered,
-			beginningFragment:    offset == 0,
-			endingFragment:       remaining-fragmentSize == 0,
-			immediateSack:        false,
-			payloadType:          ppi,
-			streamSequenceNumber: s.sequenceNumber,
-			head:                 head,
+			associationGeneration:  s.associationGeneration,
+			stream:                 s,
+			streamIdentifier:       s.streamIdentifier,
+			userData:               userData,
+			unordered:              unordered,
+			beginningFragment:      offset == 0,
+			endingFragment:         remaining-fragmentSize == 0,
+			immediateSack:          false,
+			payloadType:            ppi,
+			streamSequenceNumber:   s.sequenceNumber,
+			messageIdentifier:      mid,
+			fragmentSequenceNumber: fsn,
+			iData:                  useInterleaving,
+			head:                   head,
+		}
+
+		if useInterleaving {
+			chunk.streamSequenceNumber = uint16(mid) //nolint:gosec
 		}
 
 		if head == nil {
@@ -360,6 +418,7 @@ func (s *Stream) packetize(raw []byte, ppi PayloadProtocolIdentifier) ([]*chunkP
 
 		chunks = append(chunks, chunk)
 
+		fsn++
 		remaining -= fragmentSize
 		offset += fragmentSize
 	}
@@ -368,7 +427,7 @@ func (s *Stream) packetize(raw []byte, ppi PayloadProtocolIdentifier) ([]*chunkP
 	// Note: When transmitting ordered and unordered data, an endpoint does
 	// not increment its Stream Sequence Number when transmitting a DATA
 	// chunk with U flag set to 1.
-	if !unordered {
+	if !useInterleaving && !unordered {
 		s.sequenceNumber++
 	}
 
@@ -503,6 +562,17 @@ func (s *Stream) onInboundStreamReset() {
 		s.log.Debugf("[%s] state change: closing => closed", s.name)
 		s.state = StreamStateClosed
 	}
+}
+
+func (s *Stream) resetOutgoingStreamSequenceNumbers() {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	// RFC 8260 extends RFC 6525 stream reset, so when an outgoing stream is
+	// reset, the SSN and both ordered/unordered MID counters restart at zero.
+	s.sequenceNumber = 0
+	s.nextOrderedMID = 0
+	s.nextUnorderedMID = 0
 }
 
 // State return the stream state.

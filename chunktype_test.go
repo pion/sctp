@@ -15,6 +15,7 @@ func TestChunkType_String(t *testing.T) {
 		expected  string
 	}{
 		{ctPayloadData, "DATA"},
+		{ctIData, "I-DATA"},
 		{ctInit, "INIT"},
 		{ctInitAck, "INIT-ACK"},
 		{ctSack, "SACK"},
@@ -26,10 +27,13 @@ func TestChunkType_String(t *testing.T) {
 		{ctError, "ERROR"},
 		{ctCookieEcho, "COOKIE-ECHO"},
 		{ctCookieAck, "COOKIE-ACK"},
-		{ctCWR, "ECNE"},
+		{ctECNE, "ECNE"},
+		{ctCWR, "CWR"},
 		{ctShutdownComplete, "SHUTDOWN-COMPLETE"},
+		{ctAuth, "AUTH"},
 		{ctReconfig, "RECONFIG"},
 		{ctForwardTSN, "FORWARD-TSN"},
+		{ctIForwardTSN, "I-FORWARD-TSN"},
 		{chunkType(255), "Unknown ChunkType: 255"},
 	}
 

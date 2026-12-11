@@ -14,6 +14,9 @@ var (
 	// errZeroMTUOption indicates that the MTU option was set to zero.
 	errZeroMTUOption = errors.New("MTU option cannot be set to zero")
 
+	// errMTUTooSmallOption indicates that the MTU cannot fit SCTP DATA and I-DATA headers plus padding.
+	errMTUTooSmallOption = errors.New("MTU option is too small")
+
 	// errZeroMaxReceiveBufferOption indicates that the MTU option was set to zero.
 	errZeroMaxReceiveBufferOption = errors.New("MaxReceiveBuffer option cannot be set to zero")
 
@@ -22,6 +25,8 @@ var (
 
 	// errInvalidRTOMax indicates that the RTO max was set to 0 or a negative value.
 	errInvalidRTOMax = errors.New("RTO max was set to <= 0")
+	// errInvalidRTOMin indicates that the RTO min was set to 0 or a negative value.
+	errInvalidRTOMin = errors.New("RTO min was set to <= 0")
 
 	// errInvalidRackMinRTTWnd indicates the length of the local minimum window used to determine the
 	// minRTT was set to <= 0.
@@ -36,4 +41,10 @@ var (
 
 	// errInvalidSnapToken indicates a SNAP token that is not parseable.
 	errInvalidSnapToken = errors.New("SNAP token is invalid")
+
+	// errNilStreamScheduler indicates that a nil stream scheduler factory was configured.
+	errNilStreamScheduler = errors.New("stream scheduler must not be nil")
+
+	// errInvalidStreamSchedulerWeight indicates a stream scheduler weight was set to zero.
+	errInvalidStreamSchedulerWeight = errors.New("stream scheduler weight must be > 0")
 )

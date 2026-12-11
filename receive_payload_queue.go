@@ -103,6 +103,50 @@ func (q *receivePayloadQueue) pop(force bool) bool {
 	return false
 }
 
+// advanceCumulativeTSN moves the cumulative TSN forward and removes any queued
+// TSNs that are now covered by the cumulative point.
+func (q *receivePayloadQueue) advanceCumulativeTSN(cumulativeTSN uint32) {
+	if !sna32LT(q.cumulativeTSN, cumulativeTSN) {
+		return
+	}
+
+	if q.chunkSize == 0 || sna32LTE(q.tailTSN, cumulativeTSN) {
+		for i := range q.tsnBitmask {
+			q.tsnBitmask[i] = 0
+		}
+		q.chunkSize = 0
+		q.cumulativeTSN = cumulativeTSN
+		q.tailTSN = cumulativeTSN
+
+		return
+	}
+
+	q.clearTSNRange(q.cumulativeTSN+1, cumulativeTSN)
+	q.cumulativeTSN = cumulativeTSN
+	if q.chunkSize == 0 {
+		q.tailTSN = cumulativeTSN
+	}
+}
+
+func (q *receivePayloadQueue) clearTSNRange(startTSN, endTSN uint32) {
+	for remaining := endTSN - startTSN + 1; remaining > 0; {
+		offset := startTSN % 64
+		n := min(remaining, 64-offset)
+		mask := ^uint64(0)
+		if n < 64 {
+			mask = ((uint64(1) << n) - 1) << offset
+		}
+
+		index := int(startTSN/64) % len(q.tsnBitmask)
+		cleared := q.tsnBitmask[index] & mask
+		q.tsnBitmask[index] &^= mask
+		q.chunkSize -= bits.OnesCount64(cleared)
+
+		startTSN += n
+		remaining -= n
+	}
+}
+
 // popDuplicates returns an array of TSN values that were duplicated.
 func (q *receivePayloadQueue) popDuplicates() []uint32 {
 	dups := q.dupTSN
@@ -111,10 +155,10 @@ func (q *receivePayloadQueue) popDuplicates() []uint32 {
 	return dups
 }
 
-func (q *receivePayloadQueue) getGapAckBlocks() (gapAckBlocks []gapAckBlock) {
+func (q *receivePayloadQueue) getGapAckBlocks(maxBlocks int) (gapAckBlocks []gapAckBlock) {
 	var ackBlock gapAckBlock
 
-	if q.chunkSize == 0 {
+	if q.chunkSize == 0 || maxBlocks <= 0 {
 		return nil
 	}
 
@@ -122,7 +166,7 @@ func (q *receivePayloadQueue) getGapAckBlocks() (gapAckBlocks []gapAckBlock) {
 	// the Cumulative TSN Ack and up to the highest TSN newly received.
 	startTSN, endTSN := q.cumulativeTSN+1, q.tailTSN
 	var findEnd bool
-	for tsn := startTSN; sna32LTE(tsn, endTSN); {
+	for tsn := startTSN; sna32LTE(tsn, endTSN) && len(gapAckBlocks) < maxBlocks; {
 		index, offset := int(tsn/64)%len(q.tsnBitmask), int(tsn%64)
 		if !findEnd { //nolint:nestif
 			// find first received tsn as start
@@ -168,7 +212,7 @@ func (q *receivePayloadQueue) getGapAckBlocks() (gapAckBlocks []gapAckBlock) {
 }
 
 func (q *receivePayloadQueue) getGapAckBlocksString() string {
-	gapAckBlocks := q.getGapAckBlocks()
+	gapAckBlocks := q.getGapAckBlocks(q.chunkSize)
 	var str strings.Builder
 	fmt.Fprintf(&str, "cumTSN=%d", q.cumulativeTSN)
 	for _, b := range gapAckBlocks {

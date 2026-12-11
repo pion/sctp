@@ -11,12 +11,12 @@ import (
 )
 
 /*
-chunkPayloadData represents an SCTP Chunk of type DATA
+chunkPayloadData represents an SCTP Chunk of type DATA (RFC 9260 section 3.3.1)
 
 	 0                   1                   2                   3
 	 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 	+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-	|   Type = 0    | Reserved|U|B|E|    Length                     |
+	|   Type = 0    | Res |I|U|B|E|            Length               |
 	+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 	|                              TSN                              |
 	+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -29,36 +29,27 @@ chunkPayloadData represents an SCTP Chunk of type DATA
 	|                                                               |
 	+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 
-An unfragmented user message shall have both the B and E bits set to
-'1'.  Setting both B and E bits to '0' indicates a middle fragment of
-a multi-fragment user message, as summarized in the following table:
-
-	   B E                  Description
-	============================================================
-	|  1 0 | First piece of a fragmented user message          |
-	+----------------------------------------------------------+
-	|  0 0 | Middle piece of a fragmented user message         |
-	+----------------------------------------------------------+
-	|  0 1 | Last piece of a fragmented user message           |
-	+----------------------------------------------------------+
-	|  1 1 | Unfragmented message                              |
-	============================================================
-	|             Table 1: Fragment Description Flags          |
-	============================================================
+An unfragmented user message MUST have both the B and E bits set to 1.
+Setting both B and E to 0 indicates a middle fragment. See Table 4 in RFC 9260.
 */
 type chunkPayloadData struct {
 	chunkHeader
+	stream                *Stream
+	associationGeneration uint64
 
 	unordered         bool
 	beginningFragment bool
 	endingFragment    bool
 	immediateSack     bool
 
-	tsn                  uint32
-	streamIdentifier     uint16
-	streamSequenceNumber uint16
-	payloadType          PayloadProtocolIdentifier
-	userData             []byte
+	tsn                    uint32
+	streamIdentifier       uint16
+	streamSequenceNumber   uint16
+	messageIdentifier      uint32
+	fragmentSequenceNumber uint32
+	payloadType            PayloadProtocolIdentifier
+	userData               []byte
+	iData                  bool
 
 	// Whether this data chunk was acknowledged (received by peer)
 	acked         bool
@@ -66,7 +57,7 @@ type chunkPayloadData struct {
 
 	// Partial-reliability parameters used only by sender
 	since        time.Time
-	nSent        uint32 // number of transmission made for this chunk
+	nSent        uint32 // number of transmissions made for this chunk
 	_abandoned   bool
 	_allInflight bool // valid only with the first fragment
 
@@ -81,13 +72,30 @@ type chunkPayloadData struct {
 	rackInList bool
 }
 
+func (p *chunkPayloadData) StreamIdentifier() uint16 {
+	return p.streamIdentifier
+}
+
+func (p *chunkPayloadData) UserDataLen() int {
+	return len(p.userData)
+}
+
+func (p *chunkPayloadData) IsStreamReset() bool {
+	return p.userData == nil
+}
+
+func (p *chunkPayloadData) chunkPayloadData() *chunkPayloadData {
+	return p
+}
+
 const (
 	payloadDataEndingFragmentBitmask   = 1
 	payloadDataBeginingFragmentBitmask = 2
 	payloadDataUnorderedBitmask        = 4
 	payloadDataImmediateSACK           = 8
 
-	payloadDataHeaderSize = 12
+	payloadDataHeaderSize = 12 // TSN(4) + SID(2) + SSN(2) + PPID(4)
+	iDataHeaderSize       = 16
 )
 
 // PayloadProtocolIdentifier is an enum for DataChannel payload types.
@@ -107,6 +115,8 @@ const (
 // Data chunk errors.
 var (
 	ErrChunkPayloadSmall = errors.New("packet is smaller than the header size")
+	// RFC 9260 section 3.3.1: Length MUST be 16 + L with L > 0 (exclude padding).
+	ErrDATAZeroUserData = errors.New("DATA chunk carries no user data (L must be > 0)")
 )
 
 func (p PayloadProtocolIdentifier) String() string {
@@ -136,19 +146,83 @@ func (p *chunkPayloadData) unmarshal(raw []byte) error {
 	p.beginningFragment = p.flags&payloadDataBeginingFragmentBitmask != 0
 	p.endingFragment = p.flags&payloadDataEndingFragmentBitmask != 0
 
-	if len(p.raw) < payloadDataHeaderSize {
-		return ErrChunkPayloadSmall
+	switch p.typ {
+	case ctPayloadData:
+		if len(p.raw) < payloadDataHeaderSize {
+			return ErrChunkPayloadSmall
+		}
+		p.tsn = binary.BigEndian.Uint32(p.raw[0:])
+		p.streamIdentifier = binary.BigEndian.Uint16(p.raw[4:])
+		p.streamSequenceNumber = binary.BigEndian.Uint16(p.raw[6:])
+		p.payloadType = PayloadProtocolIdentifier(binary.BigEndian.Uint32(p.raw[8:]))
+		p.userData = p.raw[payloadDataHeaderSize:]
+		p.iData = false
+	case ctIData:
+		if len(p.raw) < iDataHeaderSize {
+			return ErrChunkPayloadSmall
+		}
+		p.tsn = binary.BigEndian.Uint32(p.raw[0:])
+		p.streamIdentifier = binary.BigEndian.Uint16(p.raw[4:])
+		p.messageIdentifier = binary.BigEndian.Uint32(p.raw[8:])
+		if p.beginningFragment {
+			p.payloadType = PayloadProtocolIdentifier(binary.BigEndian.Uint32(p.raw[12:]))
+			p.fragmentSequenceNumber = 0
+		} else {
+			p.fragmentSequenceNumber = binary.BigEndian.Uint32(p.raw[12:])
+			p.payloadType = PayloadTypeUnknown
+		}
+		p.streamSequenceNumber = uint16(p.messageIdentifier) //nolint:gosec // lower 16 bits for API exposure
+		p.userData = p.raw[iDataHeaderSize:]
+		p.iData = true
+	default:
+		return fmt.Errorf("%w: unsupported payload data chunk type %d", ErrChunkTypeUnhandled, p.typ)
 	}
-	p.tsn = binary.BigEndian.Uint32(p.raw[0:])
-	p.streamIdentifier = binary.BigEndian.Uint16(p.raw[4:])
-	p.streamSequenceNumber = binary.BigEndian.Uint16(p.raw[6:])
-	p.payloadType = PayloadProtocolIdentifier(binary.BigEndian.Uint32(p.raw[8:]))
-	p.userData = p.raw[payloadDataHeaderSize:]
 
+	// An empty chunk is still parsed so that the rest of the packet is
+	// processed. The association answers it with a No User Data ABORT.
 	return nil
 }
 
-func (p *chunkPayloadData) marshal() ([]byte, error) {
+func (p *chunkPayloadData) marshal() ([]byte, error) { //nolint:cyclop
+	if len(p.userData) == 0 {
+		return nil, ErrDATAZeroUserData
+	}
+
+	if p.isIData() { //nolint:nestif
+		payRaw := make([]byte, iDataHeaderSize+len(p.userData))
+
+		binary.BigEndian.PutUint32(payRaw[0:], p.tsn)
+		binary.BigEndian.PutUint16(payRaw[4:], p.streamIdentifier)
+		binary.BigEndian.PutUint16(payRaw[6:], 0)
+		binary.BigEndian.PutUint32(payRaw[8:], p.messageIdentifier)
+		if p.beginningFragment {
+			binary.BigEndian.PutUint32(payRaw[12:], uint32(p.payloadType))
+		} else {
+			binary.BigEndian.PutUint32(payRaw[12:], p.fragmentSequenceNumber)
+		}
+		copy(payRaw[iDataHeaderSize:], p.userData)
+
+		flags := uint8(0)
+		if p.endingFragment {
+			flags = 1
+		}
+		if p.beginningFragment {
+			flags |= 1 << 1
+		}
+		if p.unordered {
+			flags |= 1 << 2
+		}
+		if p.immediateSack {
+			flags |= 1 << 3
+		}
+
+		p.chunkHeader.flags = flags
+		p.chunkHeader.typ = ctIData
+		p.chunkHeader.raw = payRaw
+
+		return p.chunkHeader.marshal()
+	}
+
 	payRaw := make([]byte, payloadDataHeaderSize+len(p.userData))
 
 	binary.BigEndian.PutUint32(payRaw[0:], p.tsn)
@@ -157,18 +231,22 @@ func (p *chunkPayloadData) marshal() ([]byte, error) {
 	binary.BigEndian.PutUint32(payRaw[8:], uint32(p.payloadType))
 	copy(payRaw[payloadDataHeaderSize:], p.userData)
 
+	// Only set the defined bits; reserved bits implicitly 0 on transmit
 	flags := uint8(0)
 	if p.endingFragment {
-		flags = 1
+		flags |= payloadDataEndingFragmentBitmask
 	}
+
 	if p.beginningFragment {
-		flags |= 1 << 1
+		flags |= payloadDataBeginingFragmentBitmask
 	}
+
 	if p.unordered {
-		flags |= 1 << 2
+		flags |= payloadDataUnorderedBitmask
 	}
+
 	if p.immediateSack {
-		flags |= 1 << 3
+		flags |= payloadDataImmediateSACK
 	}
 
 	p.chunkHeader.flags = flags
@@ -184,6 +262,10 @@ func (p *chunkPayloadData) check() (abort bool, err error) {
 
 // String makes chunkPayloadData printable.
 func (p *chunkPayloadData) String() string {
+	if p.isIData() {
+		return fmt.Sprintf("%s\ntsn=%d mid=%d fsn=%d", p.chunkHeader, p.tsn, p.messageIdentifier, p.fragmentSequenceNumber)
+	}
+
 	return fmt.Sprintf("%s\n%d", p.chunkHeader, p.tsn)
 }
 
@@ -216,4 +298,22 @@ func (p *chunkPayloadData) setAllInflight() {
 
 func (p *chunkPayloadData) isFragmented() bool {
 	return p.head != nil || !p.beginningFragment || !p.endingFragment
+}
+
+func (p *chunkPayloadData) isIData() bool {
+	return p.iData || p.typ == ctIData
+}
+
+func (p *chunkPayloadData) chunkSize() int {
+	if p.isIData() {
+		return chunkHeaderSize + iDataHeaderSize + len(p.userData)
+	}
+
+	return chunkHeaderSize + payloadDataHeaderSize + len(p.userData)
+}
+
+func (p *chunkPayloadData) chunkSizeInPacket() int {
+	chunkSize := p.chunkSize()
+
+	return chunkSize + getPadding(chunkSize)
 }

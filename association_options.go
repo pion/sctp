@@ -84,12 +84,23 @@ func WithEnableZeroChecksum(b bool) AssociationOption {
 	})
 }
 
+// WithEnableInterleaving sets whether the association should negotiate message interleaving.
+// By default this is true.
+func WithEnableInterleaving(b bool) AssociationOption {
+	return sharedOption(func(c *Config) error {
+		c.enableInterleaving = b
+		c.enableInterleavingSet = true
+
+		return nil
+	})
+}
+
 // WithMTU sets the MTU size for the association.
-// By default this is 1228.
+// By default this is 1191.
 func WithMTU(size uint32) AssociationOption {
 	return sharedOption(func(c *Config) error {
-		if size == 0 {
-			return errZeroMTUOption
+		if err := validateMTU(size); err != nil {
+			return err
 		}
 		c.MTU = size
 
@@ -125,6 +136,16 @@ func WithMaxMessageSize(size uint32) AssociationOption {
 	})
 }
 
+// WithMaxReassemblyQueueEntries caps the number of DATA entries and I-DATA MIDs queued per stream.
+// A value of 0 disables the cap. By default this cap is disabled.
+func WithMaxReassemblyQueueEntries(maxEntries uint32) AssociationOption {
+	return sharedOption(func(c *Config) error {
+		c.maxReassemblyQueueEntries = maxEntries
+
+		return nil
+	})
+}
+
 // WithRTOMax sets the max retransmission timeout in ms for the association.
 func WithRTOMax(rtoMax float64) AssociationOption {
 	return sharedOption(func(c *Config) error {
@@ -132,6 +153,20 @@ func WithRTOMax(rtoMax float64) AssociationOption {
 			return errInvalidRTOMax
 		}
 		c.RTOMax = rtoMax
+
+		return nil
+	})
+}
+
+// WithRTOMin sets the min retransmission timeout in ms for the association.
+// RFC 9260 recommends 1000 ms, the default; WebRTC stacks commonly use lower
+// values (libwebrtc's dcsctp defaults to 400 ms).
+func WithRTOMin(rtoMin float64) AssociationOption {
+	return sharedOption(func(c *Config) error {
+		if rtoMin <= 0 {
+			return errInvalidRTOMin
+		}
+		c.rtoMin = rtoMin
 
 		return nil
 	})
