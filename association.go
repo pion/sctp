@@ -2758,6 +2758,8 @@ func (a *Association) handleReconfig(reconfigChunk *chunkReconfig) ([]*packet, e
 }
 
 // The caller should hold the lock.
+//
+//nolint:cyclop
 func (a *Association) handleForwardTSN(chunkTSN *chunkForwardTSN) []*packet {
 	a.log.Tracef("[%s] FwdTSN: %s", a.name, chunkTSN.String())
 
@@ -2791,6 +2793,13 @@ func (a *Association) handleForwardTSN(chunkTSN *chunkForwardTSN) []*packet {
 		a.ackState = ackStateImmediate
 		a.ackTimer.stop()
 		a.awakeWriteLoop()
+
+		return nil
+	}
+
+	// DATA beyond the receive window is dropped, so is a FORWARD TSN beyond it.
+	if sna32GT(chunkTSN.newCumulativeTSN, a.peerLastTSN()+a.payloadQueue.maxTSNOffset) {
+		a.log.Warnf("[%s] FwdTSN %d beyond the receive window, discarding", a.name, chunkTSN.newCumulativeTSN)
 
 		return nil
 	}

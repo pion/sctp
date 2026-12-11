@@ -1485,6 +1485,24 @@ func TestHandleForwardTSN(t *testing.T) {
 		assert.Nil(t, p, "should return nil")
 	})
 
+	t.Run("forward beyond the receive window is discarded", func(t *testing.T) {
+		assoc := createTestAssociation(t, Config{
+			NetConn:       &dumbConn{},
+			LoggerFactory: loggerFactory,
+		})
+		assoc.useForwardTSN = true
+		prevTSN := assoc.peerLastTSN()
+
+		fwdtsn := &chunkForwardTSN{
+			newCumulativeTSN: prevTSN + assoc.payloadQueue.maxTSNOffset + 1,
+		}
+
+		p := assoc.handleForwardTSN(fwdtsn)
+
+		assert.Equal(t, prevTSN, assoc.peerLastTSN(), "peerLastTSN should not advance")
+		assert.Nil(t, p, "should return nil")
+	})
+
 	t.Run("dup forward TSN chunk should generate sack", func(t *testing.T) {
 		assoc := createTestAssociation(t, Config{
 			NetConn:       &dumbConn{},
