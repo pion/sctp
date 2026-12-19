@@ -320,9 +320,13 @@ type Association struct {
 	partialBytesAcked         uint32
 	inFastRecovery            bool
 	fastRecoverExitPoint      uint32
-	minCwnd                   uint32 // Minimum congestion window
-	fastRtxWnd                uint32 // Send window for fast retransmit
-	cwndCAStep                uint32 // Step of congestion window increase at Congestion Avoidance
+	minCwnd                   uint32    // Minimum congestion window
+	fastRtxWnd                uint32    // Send window for fast retransmit
+	cwndCAStep                uint32    // Step of congestion window increase at Congestion Avoidance
+	enableCubic               bool      // RFC 9438 CUBIC congestion control (Config.EnableCubic)
+	cubicEpoch                time.Time // CUBIC epoch start (last loss event); zero = none yet
+	cubicWMax                 uint32    // CUBIC W_max, bytes (epoch origin)
+	cubicWLastMax             uint32    // CUBIC W_last_max, bytes (fast convergence)
 
 	// RTX & Ack timer
 	rtoMgr     *rtoManager
@@ -434,6 +438,12 @@ type Config struct {
 	FastRtxWnd uint32
 	// Step of congestion window increase at Congestion Avoidance
 	CwndCAStep uint32
+	// EnableCubic switches congestion control from the RFC 9260
+	// slow-start/congestion-avoidance behavior to RFC 9438 CUBIC.
+	// The default profile is tuned for WebRTC media; bulk transfers
+	// over lossy paths benefit from CUBIC's loss-rate-insensitive
+	// window growth.
+	EnableCubic bool
 
 	// RACK config options
 	rack rackSettings
@@ -847,6 +857,7 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 		minCwnd:                   cfg.MinCwnd,
 		fastRtxWnd:                cfg.FastRtxWnd,
 		cwndCAStep:                cfg.CwndCAStep,
+		enableCubic:               cfg.EnableCubic,
 
 		myMaxNumOutboundStreams: math.MaxUint16,
 		myMaxNumInboundStreams:  math.MaxUint16,
@@ -2356,6 +2367,7 @@ func (a *Association) restartAssociation(candidate restartCookie, init *chunkIni
 	a.setCWND(min32(4*a.MTU(), max32(2*a.MTU(), 4380)))
 	a.ssthresh = a.RWND()
 	a.partialBytesAcked, a.fastRecoverExitPoint, a.inFastRecovery = 0, 0, false
+	a.cubicEpoch, a.cubicWMax, a.cubicWLastMax = time.Time{}, 0, 0
 
 	a.rackHead, a.rackTail = nil, nil
 	a.rackReoWnd, a.rackMinRTT, a.rackKeepInflatedRecoveries = 0, 0, 0
@@ -3171,8 +3183,15 @@ func (a *Association) onCumulativeTSNAckPointAdvanced(totalBytesAcked int) {
 		//      reset partial_bytes_acked to (partial_bytes_acked - cwnd).
 		if a.partialBytesAcked >= a.CWND() && a.pendingQueue.size() > 0 {
 			a.partialBytesAcked -= a.CWND()
-			step := max(a.MTU(), a.cwndCAStep)
-			a.setCWND(a.CWND() + step)
+			if a.enableCubic {
+				// RFC 9438: window growth follows W_cubic(t) instead of
+				// the fixed CwndCAStep. This hook fires roughly once per
+				// RTT, so this is the per-RTT (delay-time) approximation.
+				a.setCWND(a.cubicTargetCwnd(time.Now()))
+			} else {
+				step := max(a.MTU(), a.cwndCAStep)
+				a.setCWND(a.CWND() + step)
+			}
 			a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d acked=%d (CA)",
 				a.name, a.CWND(), a.ssthresh, totalBytesAcked)
 		}
@@ -3230,7 +3249,15 @@ func (a *Association) processFastRetransmission( //nolint:gocognit
 						//     last sent, according to the formula described in Section 7.2.3.
 						a.inFastRecovery = true
 						a.fastRecoverExitPoint = htna
-						a.ssthresh = max32(a.CWND()/2, 4*a.MTU())
+						if a.enableCubic {
+							// RFC 9438 sec 4.5: multiplicative decrease with
+							// beta_cubic = 717/1024, and fast convergence (sec 4.7)
+							// updating W_max/W_last_max before the reduction.
+							a.cubicOnLoss(time.Now())
+							a.ssthresh = max32(a.CWND()*717/1024, 4*a.MTU())
+						} else {
+							a.ssthresh = max32(a.CWND()/2, 4*a.MTU())
+						}
 						a.setCWND(a.ssthresh)
 						a.partialBytesAcked = 0
 						a.willRetransmitFast = true
@@ -4660,6 +4687,11 @@ func (a *Association) onRetransmissionTimeout(id int, nRtos uint) { //nolint:cyc
 		//      ssthresh = max(cwnd/2, 4*MTU)
 		//      cwnd = 1*MTU
 
+		if a.enableCubic {
+			// RFC 9438: a timeout is a loss event - end the epoch and
+			// record the pre-collapse window in W_max/W_last_max.
+			a.cubicOnLoss(time.Now())
+		}
 		a.ssthresh = max32(a.CWND()/2, 4*a.MTU())
 		a.setCWND(a.MTU())
 		a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (RTO)",

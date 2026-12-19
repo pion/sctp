@@ -86,6 +86,16 @@ func WithEnableZeroChecksum(b bool) AssociationOption {
 
 // WithEnableInterleaving sets whether the association should negotiate message interleaving.
 // By default this is true.
+// WithEnableCubic enables or disables RFC 9438 CUBIC congestion control.
+// By default this is false (RFC 9260 slow start / congestion avoidance).
+func WithEnableCubic(b bool) AssociationOption {
+	return sharedOption(func(c *Config) error {
+		c.EnableCubic = b
+
+		return nil
+	})
+}
+
 func WithEnableInterleaving(b bool) AssociationOption {
 	return sharedOption(func(c *Config) error {
 		c.enableInterleaving = b
