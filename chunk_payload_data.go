@@ -189,7 +189,8 @@ func (p *chunkPayloadData) marshal() ([]byte, error) { //nolint:cyclop
 	}
 
 	if p.isIData() { //nolint:nestif
-		payRaw := make([]byte, iDataHeaderSize+len(p.userData))
+		raw := make([]byte, chunkHeaderSize+iDataHeaderSize+len(p.userData))
+		payRaw := raw[chunkHeaderSize:]
 
 		binary.BigEndian.PutUint32(payRaw[0:], p.tsn)
 		binary.BigEndian.PutUint16(payRaw[4:], p.streamIdentifier)
@@ -219,11 +220,13 @@ func (p *chunkPayloadData) marshal() ([]byte, error) { //nolint:cyclop
 		p.chunkHeader.flags = flags
 		p.chunkHeader.typ = ctIData
 		p.chunkHeader.raw = payRaw
+		p.chunkHeader.marshalHeader(raw)
 
-		return p.chunkHeader.marshal()
+		return raw, nil
 	}
 
-	payRaw := make([]byte, payloadDataHeaderSize+len(p.userData))
+	raw := make([]byte, chunkHeaderSize+payloadDataHeaderSize+len(p.userData))
+	payRaw := raw[chunkHeaderSize:]
 
 	binary.BigEndian.PutUint32(payRaw[0:], p.tsn)
 	binary.BigEndian.PutUint16(payRaw[4:], p.streamIdentifier)
@@ -252,8 +255,9 @@ func (p *chunkPayloadData) marshal() ([]byte, error) { //nolint:cyclop
 	p.chunkHeader.flags = flags
 	p.chunkHeader.typ = ctPayloadData
 	p.chunkHeader.raw = payRaw
+	p.chunkHeader.marshalHeader(raw)
 
-	return p.chunkHeader.marshal()
+	return raw, nil
 }
 
 func (p *chunkPayloadData) check() (abort bool, err error) {
