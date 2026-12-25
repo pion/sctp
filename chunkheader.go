@@ -91,13 +91,18 @@ func (c *chunkHeader) unmarshal(raw []byte) error {
 
 func (c *chunkHeader) marshal() ([]byte, error) {
 	raw := make([]byte, chunkHeaderSize+len(c.raw))
+	copy(raw[chunkHeaderSize:], c.raw)
+	c.marshalHeader(raw)
 
+	return raw, nil
+}
+
+// marshalHeader writes the header to the start of raw.
+// raw must have room for the header and c.raw.
+func (c *chunkHeader) marshalHeader(raw []byte) {
 	raw[0] = uint8(c.typ)
 	raw[1] = c.flags
 	binary.BigEndian.PutUint16(raw[2:], uint16(len(c.raw)+chunkHeaderSize)) //nolint:gosec // G115
-	copy(raw[chunkHeaderSize:], c.raw)
-
-	return raw, nil
 }
 
 func (c *chunkHeader) valueLength() int {
