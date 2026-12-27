@@ -100,7 +100,7 @@ func (s *Stream) SetDefaultPayloadType(defaultPayloadType PayloadProtocolIdentif
 	atomic.StoreUint32((*uint32)(&s.defaultPayloadType), uint32(defaultPayloadType))
 }
 
-// SetReliabilityParams sets ordering and reliability for outgoing messages on this stream.
+// SetReliabilityParams sets ordering and reliability for subsequent writes on this stream.
 func (s *Stream) SetReliabilityParams(unordered bool, relType byte, relVal uint32) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
@@ -414,6 +414,10 @@ func (s *Stream) packetize(raw []byte, ppi PayloadProtocolIdentifier) ([]*chunkP
 
 		if head == nil {
 			head = chunk
+			// All fragments share the policy in effect at Write. DCEP stays reliable.
+			if ppi != PayloadTypeWebRTCDCEP {
+				head.reliabilityType, head.reliabilityValue = s.reliabilityType, s.reliabilityValue
+			}
 		}
 
 		chunks = append(chunks, chunk)

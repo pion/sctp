@@ -1564,6 +1564,11 @@ func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
 			continue
 		}
 
+		a.checkPartialReliabilityStatus(chunkPayload)
+		if chunkPayload.abandoned() {
+			continue
+		}
+
 		// RFC 4960 Sec 7.2.4 Fast Retransmit on Gap Reports
 		//  3)  Determine how many of the earliest (i.e., lowest TSN) DATA chunks
 		//      marked for retransmission will fit into a single packet, subject
@@ -1627,7 +1632,6 @@ func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
 		a.rackRemove(chunkPayload)
 		a.rackInsert(chunkPayload)
 
-		a.checkPartialReliabilityStatus(chunkPayload)
 		toFastRetrans = append(toFastRetrans, chunkPayload)
 		a.log.Tracef("[%s] fast-retransmit: tsn=%d sent=%d htna=%d",
 			a.name, chunkPayload.tsn, chunkPayload.nSent, a.fastRecoverExitPoint)
@@ -2965,18 +2969,36 @@ func (a *Association) getOrCreateStream(
 	return s
 }
 
+// recordAcknowledgement accounts for one newly acknowledged chunk, whether
+// covered by the cumulative TSN or a gap block. The caller holds the lock.
+func (a *Association) recordAcknowledgement(
+	result *acknowledgementResult, chunk *chunkPayloadData, size int, now time.Time,
+) {
+	// Release the original stream's buffer even if its ID has been reused.
+	if stream := a.streamForAcknowledgedChunk(chunk); stream != nil {
+		result.releasedPerStream[stream] += size
+	}
+
+	// RFC 3758 section 3.5 A2 forbids congestion credit for abandoned DATA.
+	// A SACK covering a skipped TSN also gives no RTT or RACK delivery sample.
+	if chunk.abandoned() {
+		return
+	}
+	result.bytesDelivered += size
+	a.measureRTT(chunk, now)
+
+	// RFC 8985 section 5.2 includes retransmissions in RACK's delivery history.
+	if chunk.since.After(result.newestDeliveredSendTime) {
+		result.newestDeliveredSendTime = chunk.since
+		result.newestDeliveredOrigTSN = chunk.tsn
+		result.deliveredFound = true
+	}
+}
+
 // The caller should hold the lock.
 //
 //nolint:gocognit,cyclop
-func (a *Association) processSelectiveAck(selectiveAckChunk *chunkSelectiveAck) (
-	bytesAckedPerStream map[*Stream]int,
-	htna uint32,
-	newestDeliveredSendTime time.Time,
-	newestDeliveredOrigTSN uint32,
-	deliveredFound bool,
-	err error,
-) {
-	bytesAckedPerStream = map[*Stream]int{}
+func (a *Association) processSelectiveAck(selectiveAckChunk *chunkSelectiveAck) (acknowledgementResult, error) {
 	now := time.Now() // capture the time for this SACK
 	earliest := a.inflightQueue.earliestOutstanding()
 	stopT3 := earliest != nil && sna32LTE(earliest.tsn, selectiveAckChunk.cumulativeTSNAck)
@@ -2987,20 +3009,20 @@ func (a *Association) processSelectiveAck(selectiveAckChunk *chunkSelectiveAck) 
 	if sna32LT(a.cumulativeTSNAckPoint, selectiveAckChunk.cumulativeTSNAck) {
 		firstTSN := a.cumulativeTSNAckPoint + 1
 		if _, ok := a.inflightQueue.get(firstTSN); !ok {
-			return nil, 0, time.Time{}, 0, false, fmt.Errorf("%w: %v", ErrInflightQueueTSNPop, firstTSN)
+			return acknowledgementResult{}, fmt.Errorf("%w: %v", ErrInflightQueueTSNPop, firstTSN)
 		}
 		if _, ok := a.inflightQueue.get(selectiveAckChunk.cumulativeTSNAck); !ok {
-			return nil, 0, time.Time{}, 0, false,
+			return acknowledgementResult{},
 				fmt.Errorf("%w: %v", ErrInflightQueueTSNPop, selectiveAckChunk.cumulativeTSNAck)
 		}
 	}
 	for _, gap := range selectiveAckChunk.gapAckBlocks {
 		if gap.start == 0 {
-			return nil, 0, time.Time{}, 0, false,
+			return acknowledgementResult{},
 				fmt.Errorf("%w: %v", ErrTSNRequestNotExist, selectiveAckChunk.cumulativeTSNAck)
 		}
 		if gap.start > gap.end {
-			return nil, 0, time.Time{}, 0, false,
+			return acknowledgementResult{},
 				fmt.Errorf("%w: invalid Gap Ack Block %d-%d", ErrTSNRequestNotExist, gap.start, gap.end)
 		}
 
@@ -3011,12 +3033,12 @@ func (a *Association) processSelectiveAck(selectiveAckChunk *chunkSelectiveAck) 
 
 		firstTSN := selectiveAckChunk.cumulativeTSNAck + uint32(gap.start)
 		if _, ok := a.inflightQueue.get(firstTSN); !ok {
-			return nil, 0, time.Time{}, 0, false, fmt.Errorf("%w: %v", ErrTSNRequestNotExist, firstTSN)
+			return acknowledgementResult{}, fmt.Errorf("%w: %v", ErrTSNRequestNotExist, firstTSN)
 		}
 		lastTSN := selectiveAckChunk.cumulativeTSNAck + uint32(gap.end)
 		if lastTSN != firstTSN {
 			if _, ok := a.inflightQueue.get(lastTSN); !ok {
-				return nil, 0, time.Time{}, 0, false,
+				return acknowledgementResult{},
 					fmt.Errorf("%w: %v", ErrTSNRequestNotExist, lastTSN)
 			}
 		}
@@ -3028,37 +3050,23 @@ func (a *Association) processSelectiveAck(selectiveAckChunk *chunkSelectiveAck) 
 		a.t3RTX.stop()
 	}
 
+	result := acknowledgementResult{
+		releasedPerStream: make(map[*Stream]int),
+		htna:              selectiveAckChunk.cumulativeTSNAck,
+	}
+
 	// New ack point, so pop all ACKed packets from inflightQueue
 	// We add 1 because the "currentAckPoint" has already been popped from the inflight queue
 	// For the first SACK we take care of this by setting the ackpoint to cumAck - 1
 	for idx := a.cumulativeTSNAckPoint + 1; sna32LTE(idx, selectiveAckChunk.cumulativeTSNAck); idx++ {
 		chunkPayload, ok := a.inflightQueue.pop(idx)
 		if !ok {
-			return nil, 0, time.Time{}, 0, false, fmt.Errorf("%w: %v", ErrInflightQueueTSNPop, idx)
+			return acknowledgementResult{}, fmt.Errorf("%w: %v", ErrInflightQueueTSNPop, idx)
 		}
 
-		// RACK: remove from xmit-time list since it's delivered
 		a.rackRemove(chunkPayload)
-
-		if !chunkPayload.acked { //nolint:nestif
-			nBytesAcked := len(chunkPayload.userData)
-
-			// Sum acknowledged bytes against the stream generation that sent
-			// the chunk. A reset can remove that stream and allow the same ID to
-			// name a new stream before a delayed SACK arrives.
-			if stream := a.streamForAcknowledgedChunk(chunkPayload); stream != nil {
-				bytesAckedPerStream[stream] += nBytesAcked
-			}
-
-			a.measureRTT(chunkPayload, now)
-
-			// RFC 8985 (RACK) sec 5.2: RACK.segment is the most recently sent
-			// segment that has been delivered, including retransmissions.
-			if chunkPayload.since.After(newestDeliveredSendTime) {
-				newestDeliveredSendTime = chunkPayload.since
-				newestDeliveredOrigTSN = chunkPayload.tsn
-				deliveredFound = true
-			}
+		if !chunkPayload.acked {
+			a.recordAcknowledgement(&result, chunkPayload, len(chunkPayload.userData), now)
 		}
 
 		if a.inFastRecovery && chunkPayload.tsn == a.fastRecoverExitPoint {
@@ -3067,47 +3075,29 @@ func (a *Association) processSelectiveAck(selectiveAckChunk *chunkSelectiveAck) 
 		}
 	}
 
-	htna = selectiveAckChunk.cumulativeTSNAck
-
 	// Mark selectively acknowledged chunks as "acked"
 	for _, g := range selectiveAckChunk.gapAckBlocks {
 		for i := uint32(g.start); i <= uint32(g.end); i++ {
 			tsn := selectiveAckChunk.cumulativeTSNAck + i
 			chunkPayload, ok := a.inflightQueue.get(tsn)
 			if !ok {
-				return nil, 0, time.Time{}, 0, false, fmt.Errorf("%w: %v", ErrTSNRequestNotExist, tsn)
+				return acknowledgementResult{}, fmt.Errorf("%w: %v", ErrTSNRequestNotExist, tsn)
 			}
 
-			// RACK: remove from xmit-time list since it's delivered
 			a.rackRemove(chunkPayload)
-
-			if !chunkPayload.acked { //nolint:nestif
-				nBytesAcked := a.inflightQueue.markAsAcked(tsn)
-
-				// Sum acknowledged bytes against the stream generation that sent
-				// the chunk, not a later stream that reused its identifier.
-				if stream := a.streamForAcknowledgedChunk(chunkPayload); stream != nil {
-					bytesAckedPerStream[stream] += nBytesAcked
-				}
-
+			if !chunkPayload.acked {
+				size := a.inflightQueue.markAsAcked(tsn)
+				a.recordAcknowledgement(&result, chunkPayload, size, now)
 				a.log.Tracef("[%s] tsn=%d has been sacked", a.name, chunkPayload.tsn)
-
-				a.measureRTT(chunkPayload, now)
-
-				if chunkPayload.since.After(newestDeliveredSendTime) {
-					newestDeliveredSendTime = chunkPayload.since
-					newestDeliveredOrigTSN = chunkPayload.tsn
-					deliveredFound = true
-				}
 			}
 
-			if sna32LT(htna, tsn) {
-				htna = tsn
+			if sna32LT(result.htna, tsn) {
+				result.htna = tsn
 			}
 		}
 	}
 
-	return bytesAckedPerStream, htna, newestDeliveredSendTime, newestDeliveredOrigTSN, deliveredFound, nil
+	return result, nil
 }
 
 // measureRTT applies RFC 9260 section 6.3.1 C4/C5: sample once per round trip
@@ -3148,6 +3138,10 @@ func (a *Association) onCumulativeTSNAckPointAdvanced(totalBytesAcked int) {
 	} else {
 		a.log.Tracef("[%s] T3-rtx timer start (pt2)", a.name)
 		a.t3RTX.start(a.rtoMgr.getRTO())
+	}
+
+	if totalBytesAcked == 0 {
+		return
 	}
 
 	// Update congestion control parameters
@@ -3269,6 +3263,8 @@ func (a *Association) processFastRetransmission( //nolint:gocognit
 }
 
 type acknowledgementResult struct {
+	releasedPerStream       map[*Stream]int
+	bytesDelivered          int
 	htna                    uint32
 	newestDeliveredSendTime time.Time
 	newestDeliveredOrigTSN  uint32
@@ -3299,20 +3295,12 @@ func (a *Association) processAcknowledgement(
 		return acknowledgementResult{}, nil
 	}
 
-	// Process selective ack
-	bytesAckedPerStream, htna,
-		newestDeliveredSendTime, newestDeliveredOrigTSN,
-		deliveredFound, err := a.processSelectiveAck(selectiveAckChunk)
+	result, err := a.processSelectiveAck(selectiveAckChunk)
 	if err != nil {
 		return acknowledgementResult{}, err
 	}
+	result.processed = true
 
-	var totalBytesAcked int
-	for _, nBytesAcked := range bytesAckedPerStream {
-		totalBytesAcked += nBytesAcked
-	}
-
-	cumTSNAckPointAdvanced := false
 	if sna32LT(a.cumulativeTSNAckPoint, selectiveAckChunk.cumulativeTSNAck) {
 		a.log.Tracef("[%s] SACK: cumTSN advanced: %d -> %d",
 			a.name,
@@ -3320,24 +3308,17 @@ func (a *Association) processAcknowledgement(
 			selectiveAckChunk.cumulativeTSNAck)
 
 		a.cumulativeTSNAckPoint = selectiveAckChunk.cumulativeTSNAck
-		cumTSNAckPointAdvanced = true
-		a.onCumulativeTSNAckPointAdvanced(totalBytesAcked)
+		result.cumTSNAckPointAdvanced = true
+		a.onCumulativeTSNAckPointAdvanced(result.bytesDelivered)
 	}
 
-	for stream, nBytesAcked := range bytesAckedPerStream {
+	for stream, released := range result.releasedPerStream {
 		a.lock.Unlock()
-		stream.onBufferReleased(nBytesAcked)
+		stream.onBufferReleased(released)
 		a.lock.Lock()
 	}
 
-	return acknowledgementResult{
-		htna:                    htna,
-		newestDeliveredSendTime: newestDeliveredSendTime,
-		newestDeliveredOrigTSN:  newestDeliveredOrigTSN,
-		processed:               true,
-		cumTSNAckPointAdvanced:  cumTSNAckPointAdvanced,
-		deliveredFound:          deliveredFound,
-	}, nil
+	return result, nil
 }
 
 // finishAcknowledgement applies acknowledgement processing that does not
@@ -3358,27 +3339,7 @@ func (a *Association) finishAcknowledgement(
 	}
 
 	if a.partialReliabilityEnabled() {
-		// RFC 3758 Sec 3.5 C1
-		if sna32LT(a.advancedPeerTSNAckPoint, a.cumulativeTSNAckPoint) {
-			a.advancedPeerTSNAckPoint = a.cumulativeTSNAckPoint
-		}
-
-		// RFC 3758 Sec 3.5 C2
-		for i := a.advancedPeerTSNAckPoint + 1; ; i++ {
-			c, ok := a.inflightQueue.get(i)
-			if !ok {
-				break
-			}
-			if !c.abandoned() {
-				break
-			}
-			a.advancedPeerTSNAckPoint = i
-		}
-
-		// RFC 3758 Sec 3.5 C3
-		if sna32GT(a.advancedPeerTSNAckPoint, a.cumulativeTSNAckPoint) {
-			a.willSendForwardTSN = true
-		}
+		a.advancePeerTSNAckPoint()
 		a.awakeWriteLoop()
 	}
 
@@ -4080,12 +4041,16 @@ func (a *Association) movePendingDataChunkToInflightQueue(chunkPayload *chunkPay
 		chunkPayload.setAllInflight()
 	}
 
-	// Assign TSN and original send time
+	// The initial transmission is always allowed. Check partial reliability
+	// only when deciding whether another transmission may be made.
 	chunkPayload.tsn = a.generateNextTSN()
 	chunkPayload.since = time.Now()
 	chunkPayload.nSent = 1
 
-	a.checkPartialReliabilityStatus(chunkPayload)
+	// An interleaving scheduler can select any fragment first.
+	if head := chunkPayload.messageHead(); head.firstSent.IsZero() {
+		head.firstSent = chunkPayload.since
+	}
 
 	a.log.Tracef(
 		"[%s] sending ppi=%d tsn=%d ssn=%d sent=%d len=%d (%v,%v)",
@@ -4313,49 +4278,52 @@ func (a *Association) sendPayloadData(ctx context.Context, chunks []*chunkPayloa
 
 // The caller should hold the lock.
 func (a *Association) checkPartialReliabilityStatus(chunkPayload *chunkPayloadData) {
-	if !a.partialReliabilityEnabled() {
+	if !a.partialReliabilityEnabled() || chunkPayload.abandoned() {
 		return
 	}
 
-	// draft-ietf-rtcweb-data-protocol-09.txt section 6
-	//	6.  Procedures
-	//		All Data Channel Establishment Protocol messages MUST be sent using
-	//		ordered delivery and reliable transmission.
-	//
-	if chunkPayload.payloadType == PayloadTypeWebRTCDCEP {
-		return
-	}
-
-	// PR-SCTP
-	if stream, ok := a.streams[chunkPayload.streamIdentifier]; ok { //nolint:nestif
-		stream.lock.RLock()
-		if stream.reliabilityType == ReliabilityTypeRexmit {
-			// nSent counts transmissions, the first one included. Once it exceeds
-			// the limit, every allowed retransmission has been used, and the next
-			// one "would exceed the provided limit" (RFC 7496 Sec 3.1).
-			if chunkPayload.nSent > stream.reliabilityValue {
-				chunkPayload.setAbandoned(true)
-				a.rackRemove(chunkPayload)
-				a.log.Tracef(
-					"[%s] marked as abandoned: tsn=%d ppi=%d (remix: %d)",
-					a.name, chunkPayload.tsn, chunkPayload.payloadType, chunkPayload.nSent,
-				)
-			}
-		} else if stream.reliabilityType == ReliabilityTypeTimed {
-			elapsed := int64(time.Since(chunkPayload.since).Seconds() * 1000)
-			if elapsed >= int64(stream.reliabilityValue) {
-				chunkPayload.setAbandoned(true)
-				a.rackRemove(chunkPayload)
-				a.log.Tracef(
-					"[%s] marked as abandoned: tsn=%d ppi=%d (timed: %d)",
-					a.name, chunkPayload.tsn, chunkPayload.payloadType, elapsed,
-				)
-			}
+	head := chunkPayload.messageHead()
+	switch head.reliabilityType {
+	case ReliabilityTypeRexmit:
+		// nSent includes the initial transmission (RFC 7496 section 3.1).
+		if chunkPayload.nSent <= head.reliabilityValue {
+			return
 		}
-		stream.lock.RUnlock()
-	} else {
-		// Remote has reset its send side of the stream, we can still send data.
-		a.log.Tracef("[%s] stream %d not found, remote reset", a.name, chunkPayload.streamIdentifier)
+	case ReliabilityTypeTimed:
+		if time.Since(head.firstSent) < time.Duration(head.reliabilityValue)*time.Millisecond {
+			return
+		}
+	default:
+		return
+	}
+
+	head._abandoned = true
+	a.rackRemove(chunkPayload)
+	a.log.Tracef("[%s] marked as abandoned: tsn=%d ppi=%d sent=%d",
+		a.name, chunkPayload.tsn, chunkPayload.payloadType, chunkPayload.nSent)
+	if chunkPayload.abandoned() {
+		// Retry selection runs after ACK/T3 processing. Advertise a newly
+		// abandoned ordered tail in this write pass, even without another ACK.
+		a.advancePeerTSNAckPoint()
+	}
+}
+
+// advancePeerTSNAckPoint applies RFC 3758 section 3.5 C1-C3 after an ACK,
+// retransmission timeout, or a new partial-reliability abandonment.
+// The caller should hold the lock.
+func (a *Association) advancePeerTSNAckPoint() {
+	if sna32LT(a.advancedPeerTSNAckPoint, a.cumulativeTSNAckPoint) {
+		a.advancedPeerTSNAckPoint = a.cumulativeTSNAckPoint
+	}
+	for i := a.advancedPeerTSNAckPoint + 1; ; i++ {
+		c, ok := a.inflightQueue.get(i)
+		if !ok || !c.abandoned() {
+			break
+		}
+		a.advancedPeerTSNAckPoint = i
+	}
+	if sna32GT(a.advancedPeerTSNAckPoint, a.cumulativeTSNAckPoint) {
+		a.willSendForwardTSN = true
 	}
 }
 
@@ -4377,6 +4345,13 @@ func (a *Association) getDataPacketsToRetransmit(budgetScaled *int64, consumed *
 		}
 
 		if !chunkPayload.retransmit {
+			continue
+		}
+
+		a.checkPartialReliabilityStatus(chunkPayload)
+		if chunkPayload.abandoned() {
+			chunkPayload.retransmit = false
+
 			continue
 		}
 
@@ -4423,8 +4398,6 @@ func (a *Association) getDataPacketsToRetransmit(budgetScaled *int64, consumed *
 		chunkPayload.since = currRtxTimestamp
 		a.rackRemove(chunkPayload)
 		a.rackInsert(chunkPayload)
-
-		a.checkPartialReliabilityStatus(chunkPayload)
 
 		a.log.Tracef(
 			"[%s] retransmitting tsn=%d ssn=%d sent=%d",
@@ -4703,22 +4676,7 @@ func (a *Association) onRetransmissionTimeout(id int, nRtos uint) { //nolint:cyc
 		//  SHOULD try to advance the "Advanced.Peer.Ack.Point" by following
 		//  the procedures outlined in C2 - C5.
 		if a.partialReliabilityEnabled() {
-			// RFC 3758 Sec 3.5 C2
-			for i := a.advancedPeerTSNAckPoint + 1; ; i++ {
-				c, ok := a.inflightQueue.get(i)
-				if !ok {
-					break
-				}
-				if !c.abandoned() {
-					break
-				}
-				a.advancedPeerTSNAckPoint = i
-			}
-
-			// RFC 3758 Sec 3.5 C3
-			if sna32GT(a.advancedPeerTSNAckPoint, a.cumulativeTSNAckPoint) {
-				a.willSendForwardTSN = true
-			}
+			a.advancePeerTSNAckPoint()
 		}
 
 		a.log.Debugf("[%s] T3-rtx timed out: nRtos=%d cwnd=%d ssthresh=%d", a.name, nRtos, a.CWND(), a.ssthresh)
@@ -5263,11 +5221,27 @@ func (a *Association) onPTOTimerLocked() {
 		latest = c
 	}
 
-	if latest != nil && !latest.retransmit {
+	if latest != nil && !a.shouldSkipProbe(latest) {
 		latest.retransmit = true
 		a.log.Tracef("[%s] PTO fired: probe tsn=%d", a.name, latest.tsn)
 		a.awakeWriteLoop()
 	}
+}
+
+// A speculative probe must not abandon an original still in flight.
+// Leave loss detection to RACK, fast retransmit, or T3 when no retry is allowed.
+// The caller holds the association lock.
+func (a *Association) shouldSkipProbe(c *chunkPayloadData) bool {
+	if c.retransmit {
+		return true
+	}
+	if !a.partialReliabilityEnabled() {
+		return false
+	}
+	head := c.messageHead()
+
+	return (head.reliabilityType == ReliabilityTypeRexmit && c.nSent > head.reliabilityValue) ||
+		(head.reliabilityType == ReliabilityTypeTimed && head.reliabilityValue == 0)
 }
 
 func (a *Association) rackInsert(c *chunkPayloadData) {

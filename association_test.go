@@ -2821,6 +2821,7 @@ func TestAssocUnreliableRexmitLimit(t *testing.T) {
 		sends     int
 		delivered bool
 	}{
+		{limit: 0, drops: 0, sends: 1, delivered: true},
 		{limit: 0, drops: 1, sends: 1, delivered: false},
 		{limit: 1, drops: 1, sends: 2, delivered: true},
 		{limit: 1, drops: 2, sends: 2, delivered: false},
@@ -2933,6 +2934,216 @@ func runRexmitLimit(t *testing.T, limit uint32, drops int) (int, bool) { //nolin
 	}
 
 	return countSends(), delivered.Load() == 1
+}
+
+func TestAssocZeroRetransmitKeepsDelayedInitial(t *testing.T) { //nolint:cyclop
+	for _, interleaving := range []bool{false, true} {
+		for _, size := range []int{1000, 2000} {
+			t.Run(fmt.Sprintf("interleaving=%t/bytes=%d", interleaving, size), func(t *testing.T) {
+				br := test.NewBridge()
+				a0, a1, err := createNewAssociationPairWithInterleaving(br, ackModeNoDelay, 0, interleaving, interleaving)
+				require.NoError(t, err)
+				defer closeAssociationPair(br, a0, a1)
+				s0, s1, err := establishSessionPair(br, a0, a1, 1)
+				require.NoError(t, err)
+				s0.SetReliabilityParams(false, ReliabilityTypeRexmit, 0)
+				// Isolate initial abandonment from RACK's independent early-loss
+				// declaration on a sub-millisecond in-memory path.
+				a0.lock.Lock()
+				a0.rackReorderingSeen = true
+				a0.rackReoWnd = 100 * time.Millisecond
+				a0.rack.rackReoWndFloor = 100 * time.Millisecond
+				a0.srtt.Store(a0.rtoMgr.setNewRTT(400))
+				a0.lock.Unlock()
+
+				var mu sync.Mutex
+				var held []byte
+				released := false
+				forwardCount := 0
+				var gapAck atomic.Bool
+				br.Filter(0, func(raw []byte) bool {
+					p := &packet{}
+					if p.unmarshal(true, raw) != nil {
+						return true
+					}
+					mu.Lock()
+					defer mu.Unlock()
+					for _, c := range p.chunks {
+						switch c := c.(type) {
+						case *chunkForwardTSN, *chunkIForwardTSN:
+							forwardCount++
+						case *chunkPayloadData:
+							if !released && c.beginningFragment && len(c.userData) > 0 && c.userData[0] == 0xa1 {
+								held = append([]byte(nil), raw...)
+
+								return false
+							}
+						}
+					}
+
+					return true
+				})
+				br.Filter(1, func(raw []byte) bool {
+					p := &packet{}
+					if p.unmarshal(true, raw) == nil {
+						for _, c := range p.chunks {
+							if sack, ok := c.(*chunkSelectiveAck); ok && len(sack.gapAckBlocks) > 0 {
+								gapAck.Store(true)
+							}
+						}
+					}
+
+					return true
+				})
+				payload := bytes.Repeat([]byte{0xa1}, size)
+				tail := bytes.Repeat([]byte{0xb2}, 64)
+				_, err = s0.WriteSCTP(payload, PayloadTypeWebRTCBinary)
+				require.NoError(t, err)
+				require.Eventually(t, func() bool {
+					br.Tick()
+					mu.Lock()
+					defer mu.Unlock()
+
+					return len(held) > 0
+				}, time.Second, time.Millisecond)
+				_, err = s0.WriteSCTP(tail, PayloadTypeWebRTCBinary)
+				require.NoError(t, err)
+				require.Eventually(t, func() bool {
+					br.Tick()
+
+					return gapAck.Load()
+				}, time.Second, time.Millisecond)
+				// Let the sender process the gap ACK without declaring a loss:
+				// at most two later DATA chunks, below the fast-retry threshold.
+				for range 20 {
+					br.Tick()
+					time.Sleep(time.Millisecond)
+				}
+				mu.Lock()
+				initial, forwarded := held, forwardCount
+				released = true
+				mu.Unlock()
+				require.NotEmpty(t, initial)
+				require.Zero(t, forwarded, "initial DATA must not be skipped by Forward-TSN before a retry is needed")
+				require.True(t, br.Push(initial, 0))
+				received := readPartialReliabilityMessages(t, br, s1, 2)
+				require.Equal(t, [][]byte{payload, tail}, received)
+			})
+		}
+	}
+}
+
+func TestAssocTimedLifetimeSurvivesRetryAndReleasesOrderedTail(t *testing.T) {
+	for _, interleaving := range []bool{false, true} {
+		for _, size := range []int{1000, 2000} {
+			t.Run(fmt.Sprintf("interleaving=%t/bytes=%d", interleaving, size), func(t *testing.T) {
+				br := test.NewBridge()
+				a0, a1, err := createNewAssociationPairWithInterleaving(br, ackModeNoDelay, 0, interleaving, interleaving)
+				require.NoError(t, err)
+				defer closeAssociationPair(br, a0, a1)
+				s0, s1, err := establishSessionPair(br, a0, a1, 1)
+				require.NoError(t, err)
+				a0.rtoMgr.setRTO(50, true)
+				const lifetimeMS uint32 = 120
+				const lifetime = time.Duration(lifetimeMS) * time.Millisecond
+				s0.SetReliabilityParams(false, ReliabilityTypeTimed, lifetimeMS)
+
+				var mu sync.Mutex
+				var sends []time.Time
+				initialCopies := 0
+				forwarded := false
+				br.Filter(0, func(raw []byte) bool {
+					p := &packet{}
+					if p.unmarshal(true, raw) != nil {
+						return true
+					}
+					mu.Lock()
+					defer mu.Unlock()
+					for _, c := range p.chunks {
+						switch c := c.(type) {
+						case *chunkForwardTSN, *chunkIForwardTSN:
+							forwarded = true
+						case *chunkPayloadData:
+							if len(c.userData) > 0 && c.userData[0] == 0xa1 {
+								sends = append(sends, time.Now())
+								if c.beginningFragment {
+									initialCopies++
+								}
+
+								return false
+							}
+						}
+					}
+
+					return true
+				})
+				_, err = s0.WriteSCTP(bytes.Repeat([]byte{0xa1}, size), PayloadTypeWebRTCBinary)
+				require.NoError(t, err)
+				require.Eventually(t, func() bool {
+					br.Tick()
+					mu.Lock()
+					defer mu.Unlock()
+
+					return initialCopies >= 2
+				}, time.Second, time.Millisecond, "test must exercise a retry before expiry")
+				// Keep the policy unchanged. The later message is received and
+				// gap-acknowledged, but ordered delivery waits for the lost head.
+				// Expiry must release it without depending on another incoming ACK.
+				tail := []byte("ordered tail after timed expiry")
+				_, err = s0.WriteSCTP(tail, PayloadTypeWebRTCBinary)
+				require.NoError(t, err)
+				require.Equal(t, [][]byte{tail}, readPartialReliabilityMessages(t, br, s1, 1))
+				mu.Lock()
+				first, last, sawForward := sends[0], sends[len(sends)-1], forwarded
+				mu.Unlock()
+				require.True(t, sawForward, "expired ordered message must advance Forward-TSN")
+				require.Less(t, last.Sub(first), lifetime+20*time.Millisecond, "retry reset the message lifetime")
+				require.Eventually(t, func() bool {
+					br.Tick()
+
+					return a0.BufferedAmount() == 0
+				}, time.Second, time.Millisecond)
+			})
+		}
+	}
+}
+
+func readPartialReliabilityMessages(t *testing.T, br *test.Bridge, stream *Stream, count int) [][]byte {
+	t.Helper()
+	type result struct {
+		data []byte
+		err  error
+	}
+	require.NoError(t, stream.SetReadDeadline(time.Now().Add(2*time.Second)))
+	results := make(chan result, count)
+	go func() {
+		for range count {
+			buf := make([]byte, 4096)
+			n, _, err := stream.ReadSCTP(buf)
+			results <- result{data: buf[:n], err: err}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	var received [][]byte
+	for len(received) < count {
+		select {
+		case value := <-results:
+			require.NoError(t, value.err)
+			received = append(received, value.data)
+		case <-ticker.C:
+			br.Tick()
+		case <-timer.C:
+			require.FailNow(t, "partial-reliability stream did not make progress")
+		}
+	}
+
+	return received
 }
 
 func TestInitVerificationTagIsZero(t *testing.T) { //nolint:cyclop
@@ -7307,6 +7518,182 @@ func TestRACK_PTO_ProbesLatestOutstanding_WhenNoPending(t *testing.T) {
 	assert.True(t, got1.retransmit, "latest outstanding should be probed by PTO")
 }
 
+// Drive sends and timeouts explicitly so no timer races the assertions.
+func newRetryTestStream(t *testing.T, opts ...AssociationOption) (*Association, *Stream) {
+	t.Helper()
+	assoc := createTestAssociationWithOptions(t, Config{}, opts...)
+	close(assoc.closeWriteLoopCh)
+	assoc.closeAllTimers()
+	assoc.setState(established)
+	assoc.setRWND(65536)
+	assoc.useForwardTSN = true
+	stream, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+
+	return assoc, stream
+}
+
+func TestAssocRetryUsesMessagePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		initial byte
+		next    byte
+		ppi     PayloadProtocolIdentifier
+		retry   bool
+	}{
+		{"reliable", ReliabilityTypeReliable, ReliabilityTypeRexmit, PayloadTypeWebRTCBinary, true},
+		{"zero retries", ReliabilityTypeRexmit, ReliabilityTypeReliable, PayloadTypeWebRTCBinary, false},
+		{"zero lifetime", ReliabilityTypeTimed, ReliabilityTypeReliable, PayloadTypeWebRTCBinary, false},
+		{"DCEP", ReliabilityTypeRexmit, ReliabilityTypeRexmit, PayloadTypeWebRTCDCEP, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assoc, stream := newRetryTestStream(t)
+			stream.SetReliabilityParams(false, tc.initial, 0)
+			_, err := stream.WriteSCTP([]byte("first"), tc.ppi)
+			require.NoError(t, err)
+			chunks, _ := assoc.popPendingDataChunksToSend(nil, nil)
+			require.Len(t, chunks, 1)
+			stream.SetReliabilityParams(false, tc.next, 0)
+
+			assoc.onPTOTimer()
+			assert.Equal(t, tc.retry, chunks[0].retransmit, "PTO must respect the original policy")
+			assert.False(t, chunks[0].abandoned())
+
+			assoc.onRetransmissionTimeout(timerT3RTX, 1)
+			packets, _ := assoc.gatherOutbound()
+			require.Len(t, packets, 1)
+			if tc.retry {
+				assert.Equal(t, ctPayloadData, chunkType(packets[0][commonHeaderSize]))
+			} else {
+				assert.Equal(t, ctForwardTSN, chunkType(packets[0][commonHeaderSize]))
+			}
+		})
+	}
+}
+
+func TestAssocTimedTailSentFirst(t *testing.T) {
+	assoc, stream := newRetryTestStream(t, WithInterleavingOptions(
+		WithInterleavingStreamSchedulerFactory(func() InterleavingStreamScheduler { return &lifoStreamScheduler{} }),
+	))
+	assoc.peerInterleaving, assoc.peerIForwardTSN = true, true
+	require.NoError(t, assoc.updateInterleavingState())
+	assoc.setRWND(1500)
+	stream.SetReliabilityParams(false, ReliabilityTypeTimed, 60000)
+	_, err := stream.Write(make([]byte, 2000))
+	require.NoError(t, err)
+
+	chunks, _ := assoc.popPendingDataChunksToSend(nil, nil)
+	require.Len(t, chunks, 1)
+	tail := chunks[0]
+	require.True(t, tail.endingFragment)
+	require.NotNil(t, tail.head)
+	first := tail.since
+	assoc.inflightQueue.markAllToRetrasmit()
+	require.Len(t, assoc.getDataPacketsToRetransmit(nil, nil), 1, "the tail is still within its lifetime")
+
+	assoc.setRWND(1500)
+	chunks, _ = assoc.popPendingDataChunksToSend(nil, nil)
+	require.Len(t, chunks, 1)
+	require.Same(t, tail.head, chunks[0])
+	assert.Equal(t, first, tail.head.firstSent, "sending the beginning fragment must not restart the lifetime")
+}
+
+func TestAssocAbandonedRetryDoesNotRepeatForwardTSN(t *testing.T) {
+	assoc, stream := newRetryTestStream(t)
+	stream.SetReliabilityParams(false, ReliabilityTypeRexmit, 0)
+	_, err := stream.Write([]byte("lost"))
+	require.NoError(t, err)
+	chunks, _ := assoc.popPendingDataChunksToSend(nil, nil)
+	require.Len(t, chunks, 1)
+
+	// Only another timeout should repeat the skip while the SACK is pending.
+	for timeout := uint(1); timeout <= 2; timeout++ {
+		assoc.onRetransmissionTimeout(timerT3RTX, timeout)
+		packets, _ := assoc.gatherOutbound()
+		require.Len(t, packets, 1)
+		assert.Equal(t, ctForwardTSN, chunkType(packets[0][commonHeaderSize]))
+		assoc.ActiveHeartbeat()
+		packets, _ = assoc.gatherOutbound()
+		require.Len(t, packets, 1)
+		assert.Equal(t, ctHeartbeat, chunkType(packets[0][commonHeaderSize]))
+	}
+}
+
+func TestAssocForwardTSNAckReleasesBufferWithoutDeliveryCredit(t *testing.T) {
+	for _, interleaving := range []bool{false, true} {
+		t.Run(fmt.Sprintf("interleaving=%t", interleaving), func(t *testing.T) {
+			assoc, stream := newRetryTestStream(t)
+			forwardType := ctForwardTSN
+			if interleaving {
+				assoc.peerInterleaving, assoc.peerIForwardTSN = true, true
+				require.NoError(t, assoc.updateInterleavingState())
+				forwardType = ctIForwardTSN
+			}
+			stream.SetReliabilityParams(false, ReliabilityTypeTimed, 20)
+			_, err := stream.Write(make([]byte, 2000))
+			require.NoError(t, err)
+			chunks, _ := assoc.popPendingDataChunksToSend(nil, nil)
+			require.Len(t, chunks, 2)
+			chunks[0].firstSent = time.Now().Add(-time.Second)
+
+			// Pending data makes slow start eligible to grow cwnd on a real delivery.
+			pending, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			_, err = pending.Write([]byte("pending"))
+			require.NoError(t, err)
+			assoc.onRetransmissionTimeout(timerT3RTX, 1)
+			packets, _ := assoc.gatherOutbound()
+			require.Len(t, packets, 1)
+			require.Equal(t, forwardType, chunkType(packets[0][commonHeaderSize]))
+			require.Equal(t, assoc.MTU(), assoc.CWND())
+
+			assoc.lock.Lock()
+			err = assoc.handleSack(&chunkSelectiveAck{cumulativeTSNAck: chunks[1].tsn})
+			assoc.lock.Unlock()
+			require.NoError(t, err)
+			assert.Zero(t, stream.BufferedAmount())
+			assert.Zero(t, assoc.inflightQueue.size())
+			assert.Equal(t, assoc.MTU(), assoc.CWND())
+			assert.Zero(t, assoc.SRTT())
+			assert.True(t, assoc.rackDeliveredTime.IsZero())
+		})
+	}
+}
+
+func TestAssocMixedSackCreditsOnlyDeliveredData(t *testing.T) {
+	assoc, stream := newRetryTestStream(t)
+	for _, policy := range []byte{ReliabilityTypeRexmit, ReliabilityTypeReliable, ReliabilityTypeReliable, ReliabilityTypeRexmit} {
+		stream.SetReliabilityParams(false, policy, 0)
+		_, err := stream.Write([]byte("data"))
+		require.NoError(t, err)
+	}
+	chunks, _ := assoc.popPendingDataChunksToSend(nil, nil)
+	require.Len(t, chunks, 4)
+	now := time.Now()
+	for i, c := range chunks {
+		c.since = now.Add(-time.Duration(len(chunks)-i) * time.Millisecond)
+	}
+	assoc.rackHighestDeliveredOrigTSN = assoc.cumulativeTSNAckPoint
+	assoc.checkPartialReliabilityStatus(chunks[0])
+	assoc.checkPartialReliabilityStatus(chunks[3])
+	assoc.ssthresh = assoc.CWND() - 1 // congestion avoidance
+
+	// The cumulative ACK covers a skip and a delivery. The gap ACK covers
+	// another abandoned chunk, leaving only the third chunk outstanding.
+	assoc.lock.Lock()
+	err := assoc.handleSack(&chunkSelectiveAck{
+		cumulativeTSNAck: chunks[1].tsn,
+		gapAckBlocks:     []gapAckBlock{{start: 2, end: 2}},
+	})
+	assoc.lock.Unlock()
+	require.NoError(t, err)
+	assert.Equal(t, uint64(4), stream.BufferedAmount())
+	assert.Equal(t, uint32(4), assoc.partialBytesAcked)
+	assert.Equal(t, chunks[1].since, assoc.rackDeliveredTime)
+	assert.Equal(t, chunks[1].tsn, assoc.rackHighestDeliveredOrigTSN)
+	assert.Positive(t, assoc.SRTT())
+}
+
 func TestRACK_PTO_DoesNotProbe_WhenPendingExists(t *testing.T) {
 	assoc := newRackTestAssoc(t)
 
@@ -7341,7 +7728,7 @@ func TestFastRecoveryExitOnAckedExitPoint(t *testing.T) {
 	assoc.fastRecoverExitPoint = 101
 
 	assoc.lock.Lock()
-	_, _, _, _, _, err := assoc.processSelectiveAck(&chunkSelectiveAck{ //nolint:dogsled
+	_, err := assoc.processSelectiveAck(&chunkSelectiveAck{
 		cumulativeTSNAck: 101,
 	})
 	exited := !assoc.inFastRecovery
@@ -7368,7 +7755,7 @@ func TestProcessSelectiveAck_GapBlockUint16Max(t *testing.T) {
 	assoc.inflightQueue.pushNoCheck(mkChunk(tsnInGap, time.Now()))
 
 	assoc.lock.Lock()
-	_, _, _, _, _, err := assoc.processSelectiveAck(&chunkSelectiveAck{ //nolint:dogsled
+	_, err := assoc.processSelectiveAck(&chunkSelectiveAck{
 		cumulativeTSNAck: assoc.cumulativeTSNAckPoint,
 		gapAckBlocks:     []gapAckBlock{{start: 65535, end: 65535}},
 	})
@@ -7446,7 +7833,7 @@ func TestProcessSelectiveAck_ValidationDoesNotMutateInflightQueue(t *testing.T) 
 			}
 
 			assoc.lock.Lock()
-			_, _, _, _, _, err := assoc.processSelectiveAck(&test.sack) //nolint:dogsled
+			_, err := assoc.processSelectiveAck(&test.sack)
 			assoc.lock.Unlock()
 
 			if test.expectedErr == nil {
@@ -7596,7 +7983,7 @@ func TestProcessSelectiveAck_CumulativeTSNWrap(t *testing.T) {
 	}
 
 	assoc.lock.Lock()
-	_, _, _, _, _, err := assoc.processSelectiveAck(&chunkSelectiveAck{ //nolint:dogsled
+	_, err := assoc.processSelectiveAck(&chunkSelectiveAck{
 		cumulativeTSNAck: 1,
 	})
 	assoc.lock.Unlock()
