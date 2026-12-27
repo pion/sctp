@@ -8849,3 +8849,69 @@ func TestAssociationHandleReconfig_TwoResponses(t *testing.T) {
 	assert.Empty(t, packets)
 	assert.Empty(t, assoc.reconfigs)
 }
+
+// sacksAfterBurst receives these packets, one DATA chunk each, before the write loop has a chance
+// to run, then returns the SACKs it sends. TSNs are relative to the first one expected.
+func sacksAfterBurst(t *testing.T, tsns ...uint32) (*Association, uint32, []*chunkSelectiveAck) {
+	t.Helper()
+	assoc := createTestAssociation(t, Config{LoggerFactory: logging.NewDefaultLoggerFactory()})
+	t.Cleanup(assoc.ackTimer.stop)
+	assoc.setState(established)
+	first := uint32(100)
+	assoc.payloadQueue.init(first - 1)
+
+	for _, tsn := range tsns {
+		assoc.handleChunksStart()
+		data := &chunkPayloadData{
+			tsn: first + tsn, streamIdentifier: 1, streamSequenceNumber: uint16(tsn), //nolint:gosec
+			beginningFragment: true, endingFragment: true, userData: []byte{1},
+		}
+		require.NoError(t, assoc.handleChunk(&packet{}, data))
+		assoc.handleChunksEnd()
+	}
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+	var sacks []*chunkSelectiveAck
+	for _, raw := range assoc.gatherOutboundSackPackets(nil) {
+		pkt := &packet{}
+		require.NoError(t, pkt.unmarshal(false, raw))
+		require.Len(t, pkt.chunks, 1)
+		sack, ok := pkt.chunks[0].(*chunkSelectiveAck)
+		require.True(t, ok)
+		sacks = append(sacks, sack)
+	}
+
+	return assoc, first, sacks
+}
+
+func TestSackForEverySecondPacketOfABurst(t *testing.T) {
+	assoc, first, sacks := sacksAfterBurst(t, 0, 1, 2, 3, 4, 5, 6, 7)
+	require.Len(t, sacks, 4, "one SACK for every second packet")
+	for _, sack := range sacks {
+		assert.Equal(t, first+7, sack.cumulativeTSNAck, "every SACK carries the latest TSN")
+		assert.Empty(t, sack.gapAckBlocks)
+	}
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+	assert.Empty(t, assoc.gatherOutboundSackPackets(nil), "nothing is due any more")
+}
+
+func TestSacksOfABurstNeverReportAFilledGap(t *testing.T) {
+	// The first packet arrives last: when the SACKs are sent, nothing is missing.
+	_, first, sacks := sacksAfterBurst(t, 1, 2, 3, 0)
+	require.NotEmpty(t, sacks)
+	for _, sack := range sacks {
+		assert.Equal(t, first+3, sack.cumulativeTSNAck)
+		assert.Empty(t, sack.gapAckBlocks)
+	}
+}
+
+func TestSingleSackAfterABurstWhileAGapIsOutstanding(t *testing.T) {
+	// The first packet is missing. Identical SACKs would each look like a miss indication.
+	_, first, sacks := sacksAfterBurst(t, 1, 2, 3, 4, 5, 6)
+	require.Len(t, sacks, 1)
+	assert.Equal(t, first-1, sacks[0].cumulativeTSNAck)
+	assert.Equal(t, []gapAckBlock{{start: 2, end: 7}}, sacks[0].gapAckBlocks)
+}

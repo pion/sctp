@@ -385,6 +385,8 @@ type Association struct {
 	// per inbound packet context
 	delayedAckTriggered   bool
 	immediateAckTriggered bool
+	// packets with DATA received since the last SACK was sent
+	dataPacketsSinceSACK int
 
 	blockWrite   bool
 	writePending bool
@@ -1650,17 +1652,32 @@ func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
 
 // The caller should hold the lock.
 func (a *Association) gatherOutboundSackPackets(rawPackets [][]byte) [][]byte {
-	if a.ackState == ackStateImmediate {
-		a.ackState = ackStateIdle
+	if a.ackState != ackStateImmediate {
+		return rawPackets
+	}
+	a.ackState = ackStateIdle
+
+	// RFC 9260 section 6.2: a SACK for at least every second packet. Several may be due when
+	// packets arrived faster than this loop ran. Peers limit how much they send per SACK
+	// received, so sending only one would slow them down. All of them carry the current state.
+	count := max(1, a.dataPacketsSinceSACK/2)
+	if a.payloadQueue.size() > 0 {
+		// While a TSN is missing, earlier versions of this package count every SACK that reports
+		// it as a miss indication, even if it acknowledges nothing new, and retransmit too early.
+		count = 1
+	}
+	a.dataPacketsSinceSACK = 0
+	for range count {
 		sack := a.createSelectiveAckChunk()
 		a.stats.incSACKsSent()
 		a.log.Debugf("[%s] sending SACK: %s", a.name, sack)
 		raw, err := a.marshalPacket(a.createPacket([]chunk{sack}))
 		if err != nil {
 			a.log.Warnf("[%s] failed to serialize a SACK packet", a.name)
-		} else {
-			rawPackets = append(rawPackets, raw)
+
+			break
 		}
+		rawPackets = append(rawPackets, raw)
 	}
 
 	return rawPackets
@@ -2348,6 +2365,7 @@ func (a *Association) restartAssociation(candidate restartCookie, init *chunkIni
 	a.willSendShutdown, a.willSendShutdownAck = false, false
 	a.willSendShutdownComplete, a.shutdownCompletePending = false, false
 	a.ackState, a.delayedAckTriggered, a.immediateAckTriggered = ackStateIdle, false, false
+	a.dataPacketsSinceSACK = 0
 
 	a.setPeerInit(init)
 
@@ -4475,6 +4493,10 @@ func (a *Association) handleChunksStart() {
 func (a *Association) handleChunksEnd() {
 	a.lock.Lock()
 	defer a.lock.Unlock()
+
+	if a.immediateAckTriggered || a.delayedAckTriggered {
+		a.dataPacketsSinceSACK++
+	}
 
 	if a.immediateAckTriggered {
 		a.ackState = ackStateImmediate
