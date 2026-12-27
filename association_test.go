@@ -7463,6 +7463,38 @@ func TestProcessSelectiveAck_ValidationDoesNotMutateInflightQueue(t *testing.T) 
 	}
 }
 
+func TestHandleSack_MissIndicationsNeedNewlyAcknowledgedData(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	defer assoc.t3RTX.stop()
+	missing := mkChunk(100, time.Now())
+	assoc.inflightQueue.pushNoCheck(missing)
+	for tsn := uint32(101); tsn <= 105; tsn++ {
+		assoc.inflightQueue.pushNoCheck(mkChunk(tsn, time.Now()))
+	}
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+	acknowledgeUpTo := func(tsn uint32) {
+		require.NoError(t, assoc.handleSack(&chunkSelectiveAck{
+			cumulativeTSNAck:               99,
+			advertisedReceiverWindowCredit: 4096,
+			gapAckBlocks:                   []gapAckBlock{{start: 2, end: uint16(tsn - 99)}}, //nolint:gosec
+		}))
+	}
+
+	// Only the first of these SACKs acknowledges something new.
+	for range 5 {
+		acknowledgeUpTo(102)
+	}
+	assert.Equal(t, uint32(1), missing.missIndicator)
+	assert.False(t, assoc.inFastRecovery)
+
+	acknowledgeUpTo(103)
+	acknowledgeUpTo(104)
+	assert.Equal(t, uint32(3), missing.missIndicator)
+	assert.True(t, assoc.inFastRecovery, "the third miss indication starts a fast retransmit")
+}
+
 func TestHandleSack_ReversedGapDoesNotPartiallyProcess(t *testing.T) {
 	assoc := newRackTestAssoc(t)
 	first := mkChunk(100, time.Now())

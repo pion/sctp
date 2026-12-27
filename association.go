@@ -3099,10 +3099,11 @@ func (a *Association) processSelectiveAck(selectiveAckChunk *chunkSelectiveAck) 
 					newestDeliveredOrigTSN = chunkPayload.tsn
 					deliveredFound = true
 				}
-			}
 
-			if sna32LT(htna, tsn) {
-				htna = tsn
+				// RFC 9260 section 7.2.4: only DATA not acknowledged by an earlier SACK counts.
+				if sna32LT(htna, tsn) {
+					htna = tsn
+				}
 			}
 		}
 	}
