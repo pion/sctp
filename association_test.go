@@ -7637,6 +7637,44 @@ func TestProcessSelectiveAck_CumulativeTSNWrap(t *testing.T) {
 	assert.Zero(t, assoc.inflightQueue.size())
 }
 
+func TestFastRecoveryLastsUntilAllOutstandingDataIsAcknowledged(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	defer assoc.t3RTX.stop()
+	for tsn := uint32(100); tsn <= 109; tsn++ {
+		assoc.inflightQueue.pushNoCheck(mkChunk(tsn, time.Now()))
+	}
+	assoc.myNextTSN = 110
+	assoc.setCWND(100 * assoc.MTU())
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+	acknowledge := func(cumulativeTSNAck uint32, gaps ...gapAckBlock) {
+		require.NoError(t, assoc.handleSack(&chunkSelectiveAck{
+			cumulativeTSNAck:               cumulativeTSNAck,
+			advertisedReceiverWindowCredit: 4096,
+			gapAckBlocks:                   gaps,
+		}))
+	}
+
+	// TSN 100 is reported missing three times, with TSNs up to 109 already sent.
+	for end := uint16(2); end <= 4; end++ {
+		acknowledge(99, gapAckBlock{start: 2, end: end})
+	}
+	require.True(t, assoc.inFastRecovery)
+	ssthresh := assoc.ssthresh
+
+	// It is recovered, but TSN 105 was lost in the same window: no second reduction.
+	acknowledge(104)
+	assert.True(t, assoc.inFastRecovery)
+	for end := uint16(2); end <= 4; end++ {
+		acknowledge(104, gapAckBlock{start: 2, end: end})
+	}
+	assert.Equal(t, ssthresh, assoc.ssthresh)
+
+	acknowledge(109)
+	assert.False(t, assoc.inFastRecovery)
+}
+
 func TestRTOClearsFastRecovery(t *testing.T) {
 	assoc := newRackTestAssoc(t)
 

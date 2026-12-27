@@ -1629,7 +1629,7 @@ func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
 
 		a.checkPartialReliabilityStatus(chunkPayload)
 		toFastRetrans = append(toFastRetrans, chunkPayload)
-		a.log.Tracef("[%s] fast-retransmit: tsn=%d sent=%d htna=%d",
+		a.log.Tracef("[%s] fast-retransmit: tsn=%d sent=%d exit=%d",
 			a.name, chunkPayload.tsn, chunkPayload.nSent, a.fastRecoverExitPoint)
 	}
 
@@ -3248,7 +3248,8 @@ func (a *Association) processFastRetransmission( //nolint:gocognit
 						//     destination address(es) to which the missing DATA chunks were
 						//     last sent, according to the formula described in Section 7.2.3.
 						a.inFastRecovery = true
-						a.fastRecoverExitPoint = htna
+						// 6)  Mark the highest outstanding TSN as the Fast Recovery exit point.
+						a.fastRecoverExitPoint = a.myNextTSN - 1
 						a.ssthresh = max32(a.CWND()/2, 4*a.MTU())
 						a.setCWND(a.ssthresh)
 						a.partialBytesAcked = 0
