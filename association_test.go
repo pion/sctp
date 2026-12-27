@@ -7666,10 +7666,24 @@ func TestFastRecoveryLastsUntilAllOutstandingDataIsAcknowledged(t *testing.T) {
 	// It is recovered, but TSN 105 was lost in the same window: no second reduction.
 	acknowledge(104)
 	assert.True(t, assoc.inFastRecovery)
+	<-assoc.awakeWriteLoopCh
 	for end := uint16(2); end <= 4; end++ {
 		acknowledge(104, gapAckBlock{start: 2, end: end})
 	}
 	assert.Equal(t, ssthresh, assoc.ssthresh)
+
+	// It must still be retransmitted without delay, and only once.
+	assert.NotEmpty(t, assoc.awakeWriteLoopCh, "the write loop must run")
+	budget, consumed := int64(math.MaxInt64), false
+	packets := assoc.gatherOutboundFastRetransmissionPackets(nil, &budget, &consumed)
+	require.Len(t, packets, 1)
+	pkt := &packet{}
+	require.NoError(t, pkt.unmarshal(false, packets[0]))
+	require.Len(t, pkt.chunks, 1)
+	data, ok := pkt.chunks[0].(*chunkPayloadData)
+	require.True(t, ok)
+	assert.Equal(t, uint32(105), data.tsn)
+	assert.Empty(t, assoc.gatherOutboundFastRetransmissionPackets(nil, &budget, &consumed))
 
 	acknowledge(109)
 	assert.False(t, assoc.inFastRecovery)

@@ -3207,59 +3207,48 @@ func (a *Association) processFastRetransmission( //nolint:gocognit
 	htna uint32,
 	cumTSNAckPointAdvanced bool,
 ) error {
-	// HTNA algorithm - RFC 4960 Sec 7.2.4
-	// Increment missIndicator of each chunks that the SACK reported missing
-	// when either of the following is met:
-	// a)  Not in fast-recovery
-	//     miss indications are incremented only for missing TSNs prior to the
-	//     highest TSN newly acknowledged in the SACK.
-	// b)  In fast-recovery AND the Cumulative TSN Ack Point advanced
-	//     the miss indications are incremented for all TSNs reported missing
-	//     in the SACK.
-	//nolint:nestif
-	if !a.inFastRecovery ||
-		(a.inFastRecovery && cumTSNAckPointAdvanced) {
-		var maxTSN uint32
-		if !a.inFastRecovery {
-			// a) increment only for missing TSNs prior to the HTNA
-			maxTSN = htna
-		} else {
-			// b) increment for all TSNs reported missing
-			maxTSN = cumTSNAckPoint
-			if len(gapAckBlocks) > 0 {
-				maxTSN += uint32(gapAckBlocks[len(gapAckBlocks)-1].end)
-			}
+	// HTNA algorithm - RFC 9260 Sec 7.2.4
+	// Miss indications are incremented only for missing TSNs prior to the highest TSN newly
+	// acknowledged in the SACK, in Fast Recovery too. If the SACK also advances the Cumulative TSN
+	// Ack Point in Fast Recovery, they are incremented for all TSNs it reports missing.
+	maxTSN := htna
+	if a.inFastRecovery && cumTSNAckPointAdvanced && len(gapAckBlocks) > 0 {
+		maxTSN = cumTSNAckPoint + uint32(gapAckBlocks[len(gapAckBlocks)-1].end)
+	}
+
+	for tsn := cumTSNAckPoint + 1; sna32LT(tsn, maxTSN); tsn++ {
+		c, ok := a.inflightQueue.get(tsn)
+		if !ok {
+			return fmt.Errorf("%w: %v", ErrTSNRequestNotExist, tsn)
+		}
+		if c.acked || c.abandoned() || c.missIndicator >= 3 {
+			continue
+		}
+		c.missIndicator++
+		if c.missIndicator < 3 {
+			continue
 		}
 
-		for tsn := cumTSNAckPoint + 1; sna32LT(tsn, maxTSN); tsn++ {
-			c, ok := a.inflightQueue.get(tsn)
-			if !ok {
-				return fmt.Errorf("%w: %v", ErrTSNRequestNotExist, tsn)
-			}
-			if !c.acked && !c.abandoned() && c.missIndicator < 3 {
-				c.missIndicator++
-				if c.missIndicator == 3 {
-					if a.tlrActive {
-						a.tlrApplyAdditionalLossLocked(time.Now())
-					}
+		// 1)  Mark the DATA chunk with three miss indications for retransmission.
+		a.willRetransmitFast = true
+		a.awakeWriteLoop()
+		if a.tlrActive {
+			a.tlrApplyAdditionalLossLocked(time.Now())
+		}
 
-					if !a.inFastRecovery {
-						// 2)  If not in Fast Recovery, adjust the ssthresh and cwnd of the
-						//     destination address(es) to which the missing DATA chunks were
-						//     last sent, according to the formula described in Section 7.2.3.
-						a.inFastRecovery = true
-						// 6)  Mark the highest outstanding TSN as the Fast Recovery exit point.
-						a.fastRecoverExitPoint = a.myNextTSN - 1
-						a.ssthresh = max32(a.CWND()/2, 4*a.MTU())
-						a.setCWND(a.ssthresh)
-						a.partialBytesAcked = 0
-						a.willRetransmitFast = true
+		if !a.inFastRecovery {
+			// 2)  If not in Fast Recovery, adjust the ssthresh and cwnd of the
+			//     destination address(es) to which the missing DATA chunks were
+			//     last sent, according to the formula described in Section 7.2.3.
+			a.inFastRecovery = true
+			// 6)  Mark the highest outstanding TSN as the Fast Recovery exit point.
+			a.fastRecoverExitPoint = a.myNextTSN - 1
+			a.ssthresh = max32(a.CWND()/2, 4*a.MTU())
+			a.setCWND(a.ssthresh)
+			a.partialBytesAcked = 0
 
-						a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (FR)",
-							a.name, a.CWND(), a.ssthresh, a.inflightQueue.getNumBytes())
-					}
-				}
-			}
+			a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (FR)",
+				a.name, a.CWND(), a.ssthresh, a.inflightQueue.getNumBytes())
 		}
 	}
 
