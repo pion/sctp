@@ -71,6 +71,18 @@ func (q *payloadQueue) getNumBytes() int {
 	return q.nBytes
 }
 
+// getNumBytesToRetransmit returns the bytes of the chunks marked for retransmission and not sent again yet.
+func (q *payloadQueue) getNumBytesToRetransmit() int {
+	nBytes := 0
+	for i := 0; i < q.chunks.Len(); i++ {
+		if c := q.chunks.At(i); c.retransmit || c.needsFastRetransmit() {
+			nBytes += len(c.userData)
+		}
+	}
+
+	return nBytes
+}
+
 func (q *payloadQueue) size() int {
 	return q.chunks.Len()
 }

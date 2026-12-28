@@ -281,6 +281,11 @@ func (p *chunkPayloadData) abandoned() bool {
 	return p._abandoned && p._allInflight
 }
 
+// needsFastRetransmit reports whether the chunk has three miss indications and was not sent again yet.
+func (p *chunkPayloadData) needsFastRetransmit() bool {
+	return p.missIndicator >= 3 && p.nSent <= 1 && !p.acked && !p.abandoned()
+}
+
 func (p *chunkPayloadData) setAbandoned(abandoned bool) {
 	if p.head != nil {
 		p.head._abandoned = abandoned

@@ -7689,6 +7689,65 @@ func TestFastRecoveryLastsUntilAllOutstandingDataIsAcknowledged(t *testing.T) {
 	assert.False(t, assoc.inFastRecovery)
 }
 
+func TestFastRetransmitRespectsCWNDInFastRecovery(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	defer assoc.t3RTX.stop()
+	for tsn := uint32(100); tsn <= 129; tsn++ {
+		chunk := mkChunk(tsn, time.Now())
+		chunk.userData = make([]byte, 1000)
+		assoc.inflightQueue.pushNoCheck(chunk)
+	}
+	assoc.myNextTSN = 130
+	assoc.setCWND(30000)
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+	acknowledge := func(gaps ...gapAckBlock) {
+		require.NoError(t, assoc.handleSack(&chunkSelectiveAck{
+			cumulativeTSNAck:               99,
+			advertisedReceiverWindowCredit: 100000,
+			gapAckBlocks:                   gaps,
+		}))
+	}
+	retransmitted := func() []uint32 {
+		budget, consumed := int64(math.MaxInt64), false
+		tsns := []uint32{}
+		for _, raw := range assoc.gatherOutboundFastRetransmissionPackets(nil, &budget, &consumed) {
+			pkt := &packet{}
+			require.NoError(t, pkt.unmarshal(false, raw))
+			for _, c := range pkt.chunks {
+				data, ok := c.(*chunkPayloadData)
+				require.True(t, ok)
+				tsns = append(tsns, data.tsn)
+			}
+		}
+
+		return tsns
+	}
+
+	// TSNs 100 and 101 are lost. Only the packet sent on entering Fast Recovery ignores cwnd.
+	for end := uint16(3); end <= 5; end++ {
+		acknowledge(gapAckBlock{start: 3, end: end})
+	}
+	require.True(t, assoc.inFastRecovery)
+	require.Equal(t, uint32(15000), assoc.CWND())
+	assert.Equal(t, []uint32{100}, retransmitted())
+	assert.Empty(t, retransmitted())
+
+	// TSN 105 is lost too. It waits with 101 until the other chunks in flight leave room in cwnd.
+	for end := uint16(7); end <= 16; end++ {
+		acknowledge(gapAckBlock{start: 3, end: 5}, gapAckBlock{start: 7, end: end})
+		assert.Empty(t, retransmitted())
+	}
+	assoc.awakeWriteLoopCh = make(chan struct{}, 1)
+	acknowledge(gapAckBlock{start: 3, end: 5}, gapAckBlock{start: 7, end: 17})
+	assert.NotEmpty(t, assoc.awakeWriteLoopCh, "the write loop must run")
+	assert.Equal(t, []uint32{101}, retransmitted())
+	acknowledge(gapAckBlock{start: 3, end: 5}, gapAckBlock{start: 7, end: 18})
+	assert.Equal(t, []uint32{105}, retransmitted())
+	assert.False(t, assoc.willRetransmitFast)
+}
+
 func TestRTOClearsFastRecovery(t *testing.T) {
 	assoc := newRackTestAssoc(t)
 
