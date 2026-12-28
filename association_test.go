@@ -7463,6 +7463,38 @@ func TestProcessSelectiveAck_ValidationDoesNotMutateInflightQueue(t *testing.T) 
 	}
 }
 
+func TestHandleSack_MissIndicationsNeedNewlyAcknowledgedData(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	defer assoc.t3RTX.stop()
+	missing := mkChunk(100, time.Now())
+	assoc.inflightQueue.pushNoCheck(missing)
+	for tsn := uint32(101); tsn <= 105; tsn++ {
+		assoc.inflightQueue.pushNoCheck(mkChunk(tsn, time.Now()))
+	}
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+	acknowledgeUpTo := func(tsn uint32) {
+		require.NoError(t, assoc.handleSack(&chunkSelectiveAck{
+			cumulativeTSNAck:               99,
+			advertisedReceiverWindowCredit: 4096,
+			gapAckBlocks:                   []gapAckBlock{{start: 2, end: uint16(tsn - 99)}}, //nolint:gosec
+		}))
+	}
+
+	// Only the first of these SACKs acknowledges something new.
+	for range 5 {
+		acknowledgeUpTo(102)
+	}
+	assert.Equal(t, uint32(1), missing.missIndicator)
+	assert.False(t, assoc.inFastRecovery)
+
+	acknowledgeUpTo(103)
+	acknowledgeUpTo(104)
+	assert.Equal(t, uint32(3), missing.missIndicator)
+	assert.True(t, assoc.inFastRecovery, "the third miss indication starts a fast retransmit")
+}
+
 func TestHandleSack_ReversedGapDoesNotPartiallyProcess(t *testing.T) {
 	assoc := newRackTestAssoc(t)
 	first := mkChunk(100, time.Now())
@@ -7603,6 +7635,117 @@ func TestProcessSelectiveAck_CumulativeTSNWrap(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Zero(t, assoc.inflightQueue.size())
+}
+
+func TestFastRecoveryLastsUntilAllOutstandingDataIsAcknowledged(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	defer assoc.t3RTX.stop()
+	for tsn := uint32(100); tsn <= 109; tsn++ {
+		assoc.inflightQueue.pushNoCheck(mkChunk(tsn, time.Now()))
+	}
+	assoc.myNextTSN = 110
+	assoc.setCWND(100 * assoc.MTU())
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+	acknowledge := func(cumulativeTSNAck uint32, gaps ...gapAckBlock) {
+		require.NoError(t, assoc.handleSack(&chunkSelectiveAck{
+			cumulativeTSNAck:               cumulativeTSNAck,
+			advertisedReceiverWindowCredit: 4096,
+			gapAckBlocks:                   gaps,
+		}))
+	}
+
+	// TSN 100 is reported missing three times, with TSNs up to 109 already sent.
+	for end := uint16(2); end <= 4; end++ {
+		acknowledge(99, gapAckBlock{start: 2, end: end})
+	}
+	require.True(t, assoc.inFastRecovery)
+	ssthresh := assoc.ssthresh
+
+	// It is recovered, but TSN 105 was lost in the same window: no second reduction.
+	acknowledge(104)
+	assert.True(t, assoc.inFastRecovery)
+	<-assoc.awakeWriteLoopCh
+	for end := uint16(2); end <= 4; end++ {
+		acknowledge(104, gapAckBlock{start: 2, end: end})
+	}
+	assert.Equal(t, ssthresh, assoc.ssthresh)
+
+	// It must still be retransmitted without delay, and only once.
+	assert.NotEmpty(t, assoc.awakeWriteLoopCh, "the write loop must run")
+	budget, consumed := int64(math.MaxInt64), false
+	packets := assoc.gatherOutboundFastRetransmissionPackets(nil, &budget, &consumed)
+	require.Len(t, packets, 1)
+	pkt := &packet{}
+	require.NoError(t, pkt.unmarshal(false, packets[0]))
+	require.Len(t, pkt.chunks, 1)
+	data, ok := pkt.chunks[0].(*chunkPayloadData)
+	require.True(t, ok)
+	assert.Equal(t, uint32(105), data.tsn)
+	assert.Empty(t, assoc.gatherOutboundFastRetransmissionPackets(nil, &budget, &consumed))
+
+	acknowledge(109)
+	assert.False(t, assoc.inFastRecovery)
+}
+
+func TestFastRetransmitRespectsCWNDInFastRecovery(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	defer assoc.t3RTX.stop()
+	for tsn := uint32(100); tsn <= 129; tsn++ {
+		chunk := mkChunk(tsn, time.Now())
+		chunk.userData = make([]byte, 1000)
+		assoc.inflightQueue.pushNoCheck(chunk)
+	}
+	assoc.myNextTSN = 130
+	assoc.setCWND(30000)
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+	acknowledge := func(gaps ...gapAckBlock) {
+		require.NoError(t, assoc.handleSack(&chunkSelectiveAck{
+			cumulativeTSNAck:               99,
+			advertisedReceiverWindowCredit: 100000,
+			gapAckBlocks:                   gaps,
+		}))
+	}
+	retransmitted := func() []uint32 {
+		budget, consumed := int64(math.MaxInt64), false
+		tsns := []uint32{}
+		for _, raw := range assoc.gatherOutboundFastRetransmissionPackets(nil, &budget, &consumed) {
+			pkt := &packet{}
+			require.NoError(t, pkt.unmarshal(false, raw))
+			for _, c := range pkt.chunks {
+				data, ok := c.(*chunkPayloadData)
+				require.True(t, ok)
+				tsns = append(tsns, data.tsn)
+			}
+		}
+
+		return tsns
+	}
+
+	// TSNs 100 and 101 are lost. Only the packet sent on entering Fast Recovery ignores cwnd.
+	for end := uint16(3); end <= 5; end++ {
+		acknowledge(gapAckBlock{start: 3, end: end})
+	}
+	require.True(t, assoc.inFastRecovery)
+	require.Equal(t, uint32(15000), assoc.CWND())
+	assert.Equal(t, []uint32{100}, retransmitted())
+	assert.Empty(t, retransmitted())
+
+	// TSN 105 is lost too. It waits with 101 until the other chunks in flight leave room in cwnd.
+	for end := uint16(7); end <= 16; end++ {
+		acknowledge(gapAckBlock{start: 3, end: 5}, gapAckBlock{start: 7, end: end})
+		assert.Empty(t, retransmitted())
+	}
+	assoc.awakeWriteLoopCh = make(chan struct{}, 1)
+	acknowledge(gapAckBlock{start: 3, end: 5}, gapAckBlock{start: 7, end: 17})
+	assert.NotEmpty(t, assoc.awakeWriteLoopCh, "the write loop must run")
+	assert.Equal(t, []uint32{101}, retransmitted())
+	acknowledge(gapAckBlock{start: 3, end: 5}, gapAckBlock{start: 7, end: 18})
+	assert.Equal(t, []uint32{105}, retransmitted())
+	assert.False(t, assoc.willRetransmitFast)
 }
 
 func TestRTOClearsFastRecovery(t *testing.T) {

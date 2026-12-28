@@ -319,6 +319,7 @@ type Association struct {
 	ssthresh                  uint32 // slow start threshold
 	partialBytesAcked         uint32
 	inFastRecovery            bool
+	fastRtxIgnoresCwnd        bool // true until the packet sent on entering Fast Recovery
 	fastRecoverExitPoint      uint32
 	minCwnd                   uint32 // Minimum congestion window
 	fastRtxWnd                uint32 // Send window for fast retransmit
@@ -1539,11 +1540,12 @@ func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
 	if !a.willRetransmitFast {
 		return rawPackets
 	}
-	a.willRetransmitFast = false
 
 	toFastRetrans := []*chunkPayloadData{}
 	fastRetransSize := int(commonHeaderSize)
 	fastRetransWnd := int(max(a.MTU(), a.fastRtxWnd))
+	// Chunks marked for retransmission are not in flight anymore.
+	bytesInFlight := a.inflightQueue.getNumBytes() - a.inflightQueue.getNumBytesToRetransmit()
 	now := time.Now()
 
 	// MTU bundling + burst budgeting tracker
@@ -1553,31 +1555,35 @@ func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
 	for i := 0; ; i++ {
 		chunkPayload, ok := a.inflightQueue.get(a.cumulativeTSNAckPoint + uint32(i) + 1) //nolint:gosec // G115
 		if !ok {
+			// No chunk is left waiting for cwnd or for the burst budget.
+			a.willRetransmitFast = false
+			a.fastRtxIgnoresCwnd = false
+
 			break // end of pending data
 		}
 
-		if chunkPayload.acked || chunkPayload.abandoned() {
+		if !chunkPayload.needsFastRetransmit() {
 			continue
 		}
 
-		if chunkPayload.nSent > 1 || chunkPayload.missIndicator < 3 {
-			continue
-		}
-
-		// RFC 4960 Sec 7.2.4 Fast Retransmit on Gap Reports
-		//  3)  Determine how many of the earliest (i.e., lowest TSN) DATA chunks
-		//      marked for retransmission will fit into a single packet, subject
-		//      to constraint of the path MTU of the destination transport
-		//      address to which the packet is being sent.  Call this value K.
-		//      Retransmit those K DATA chunks in a single packet.  When a Fast
-		//      Retransmit is being performed, the sender SHOULD ignore the value
-		//      of cwnd and SHOULD NOT delay retransmission for this single
-		//		packet.
+		// RFC 9260 Sec 7.2.4 Fast Retransmit on Gap Reports
+		//  3)  If not in Fast Recovery, determine how many of the earliest
+		//      (i.e., lowest TSN) DATA chunks marked for retransmission will fit
+		//      into a single packet, subject to constraint of the PMTU of the
+		//      destination transport address to which the packet is being sent.
+		//      Call this value K.  Retransmit those K DATA chunks in a single
+		//      packet.  When a Fast Retransmit is being performed, the sender
+		//      SHOULD ignore the value of cwnd and SHOULD NOT delay
+		//      retransmission for this single packet.
+		//  5)  [...] Those TSNs marked for retransmission due to the
+		//      Fast-Retransmit algorithm that did not fit in the sent datagram
+		//      [...] will be retransmitted later on as soon as cwnd allows.
 
 		chunkBytes := chunkPayload.chunkSizeInPacket()
 
 		// fast retransmit window cap
-		if fastRetransWnd < fastRetransSize+chunkBytes {
+		allowedByFastRtxWnd := a.fastRtxIgnoresCwnd && fastRetransSize+chunkBytes <= fastRetransWnd
+		if !allowedByFastRtxWnd && bytesInFlight+len(chunkPayload.userData) > int(a.CWND()) {
 			break
 		}
 
@@ -1619,9 +1625,11 @@ func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
 		}
 
 		fastRetransSize += chunkBytes
+		bytesInFlight += len(chunkPayload.userData)
 		a.stats.incFastRetrans()
 
 		// Update for retransmission
+		chunkPayload.retransmit = false
 		chunkPayload.nSent++
 		chunkPayload.since = now
 		a.rackRemove(chunkPayload)
@@ -1629,13 +1637,14 @@ func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
 
 		a.checkPartialReliabilityStatus(chunkPayload)
 		toFastRetrans = append(toFastRetrans, chunkPayload)
-		a.log.Tracef("[%s] fast-retransmit: tsn=%d sent=%d htna=%d",
+		a.log.Tracef("[%s] fast-retransmit: tsn=%d sent=%d exit=%d",
 			a.name, chunkPayload.tsn, chunkPayload.nSent, a.fastRecoverExitPoint)
 	}
 
 	if len(toFastRetrans) == 0 {
 		return rawPackets
 	}
+	a.fastRtxIgnoresCwnd = false
 
 	for _, p := range a.bundleDataChunksIntoPackets(toFastRetrans) {
 		raw, err := a.marshalPacket(p)
@@ -2373,7 +2382,8 @@ func (a *Association) restartAssociation(candidate restartCookie, init *chunkIni
 	a.srtt.Store(float64(0))
 	a.setCWND(min32(4*a.MTU(), max32(2*a.MTU(), 4380)))
 	a.ssthresh = a.RWND()
-	a.partialBytesAcked, a.fastRecoverExitPoint, a.inFastRecovery = 0, 0, false
+	a.partialBytesAcked, a.fastRecoverExitPoint = 0, 0
+	a.inFastRecovery, a.fastRtxIgnoresCwnd = false, false
 
 	a.rackHead, a.rackTail = nil, nil
 	a.rackReoWnd, a.rackMinRTT, a.rackKeepInflatedRecoveries = 0, 0, 0
@@ -3099,10 +3109,11 @@ func (a *Association) processSelectiveAck(selectiveAckChunk *chunkSelectiveAck) 
 					newestDeliveredOrigTSN = chunkPayload.tsn
 					deliveredFound = true
 				}
-			}
 
-			if sna32LT(htna, tsn) {
-				htna = tsn
+				// RFC 9260 section 7.2.4: only DATA not acknowledged by an earlier SACK counts.
+				if sna32LT(htna, tsn) {
+					htna = tsn
+				}
 			}
 		}
 	}
@@ -3206,63 +3217,55 @@ func (a *Association) processFastRetransmission( //nolint:gocognit
 	htna uint32,
 	cumTSNAckPointAdvanced bool,
 ) error {
-	// HTNA algorithm - RFC 4960 Sec 7.2.4
-	// Increment missIndicator of each chunks that the SACK reported missing
-	// when either of the following is met:
-	// a)  Not in fast-recovery
-	//     miss indications are incremented only for missing TSNs prior to the
-	//     highest TSN newly acknowledged in the SACK.
-	// b)  In fast-recovery AND the Cumulative TSN Ack Point advanced
-	//     the miss indications are incremented for all TSNs reported missing
-	//     in the SACK.
-	//nolint:nestif
-	if !a.inFastRecovery ||
-		(a.inFastRecovery && cumTSNAckPointAdvanced) {
-		var maxTSN uint32
-		if !a.inFastRecovery {
-			// a) increment only for missing TSNs prior to the HTNA
-			maxTSN = htna
-		} else {
-			// b) increment for all TSNs reported missing
-			maxTSN = cumTSNAckPoint
-			if len(gapAckBlocks) > 0 {
-				maxTSN += uint32(gapAckBlocks[len(gapAckBlocks)-1].end)
-			}
+	// HTNA algorithm - RFC 9260 Sec 7.2.4
+	// Miss indications are incremented only for missing TSNs prior to the highest TSN newly
+	// acknowledged in the SACK, in Fast Recovery too. If the SACK also advances the Cumulative TSN
+	// Ack Point in Fast Recovery, they are incremented for all TSNs it reports missing.
+	maxTSN := htna
+	if a.inFastRecovery && cumTSNAckPointAdvanced && len(gapAckBlocks) > 0 {
+		maxTSN = cumTSNAckPoint + uint32(gapAckBlocks[len(gapAckBlocks)-1].end)
+	}
+
+	for tsn := cumTSNAckPoint + 1; sna32LT(tsn, maxTSN); tsn++ {
+		c, ok := a.inflightQueue.get(tsn)
+		if !ok {
+			return fmt.Errorf("%w: %v", ErrTSNRequestNotExist, tsn)
+		}
+		if c.acked || c.abandoned() || c.missIndicator >= 3 {
+			continue
+		}
+		c.missIndicator++
+		if c.missIndicator < 3 {
+			continue
 		}
 
-		for tsn := cumTSNAckPoint + 1; sna32LT(tsn, maxTSN); tsn++ {
-			c, ok := a.inflightQueue.get(tsn)
-			if !ok {
-				return fmt.Errorf("%w: %v", ErrTSNRequestNotExist, tsn)
-			}
-			if !c.acked && !c.abandoned() && c.missIndicator < 3 {
-				c.missIndicator++
-				if c.missIndicator == 3 {
-					if a.tlrActive {
-						a.tlrApplyAdditionalLossLocked(time.Now())
-					}
+		// 1)  Mark the DATA chunk with three miss indications for retransmission.
+		a.willRetransmitFast = true
+		if a.tlrActive {
+			a.tlrApplyAdditionalLossLocked(time.Now())
+		}
 
-					if !a.inFastRecovery {
-						// 2)  If not in Fast Recovery, adjust the ssthresh and cwnd of the
-						//     destination address(es) to which the missing DATA chunks were
-						//     last sent, according to the formula described in Section 7.2.3.
-						a.inFastRecovery = true
-						a.fastRecoverExitPoint = htna
-						a.ssthresh = max32(a.CWND()/2, 4*a.MTU())
-						a.setCWND(a.ssthresh)
-						a.partialBytesAcked = 0
-						a.willRetransmitFast = true
+		if !a.inFastRecovery {
+			// 2)  If not in Fast Recovery, adjust the ssthresh and cwnd of the
+			//     destination address(es) to which the missing DATA chunks were
+			//     last sent, according to the formula described in Section 7.2.3.
+			a.inFastRecovery = true
+			// 3)  Only the packet sent on entering Fast Recovery ignores cwnd.
+			a.fastRtxIgnoresCwnd = true
+			// 6)  Mark the highest outstanding TSN as the Fast Recovery exit point.
+			a.fastRecoverExitPoint = a.myNextTSN - 1
+			a.ssthresh = max32(a.CWND()/2, 4*a.MTU())
+			a.setCWND(a.ssthresh)
+			a.partialBytesAcked = 0
 
-						a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (FR)",
-							a.name, a.CWND(), a.ssthresh, a.inflightQueue.getNumBytes())
-					}
-				}
-			}
+			a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (FR)",
+				a.name, a.CWND(), a.ssthresh, a.inflightQueue.getNumBytes())
 		}
 	}
 
-	if a.inFastRecovery && cumTSNAckPointAdvanced {
-		a.willRetransmitFast = true
+	// Chunks marked by an earlier SACK may still be waiting for cwnd.
+	if a.willRetransmitFast {
+		a.awakeWriteLoop()
 	}
 
 	return nil
@@ -4693,6 +4696,7 @@ func (a *Association) onRetransmissionTimeout(id int, nRtos uint) { //nolint:cyc
 		if a.inFastRecovery {
 			a.inFastRecovery = false
 			a.willRetransmitFast = false
+			a.fastRtxIgnoresCwnd = false
 			a.fastRecoverExitPoint = 0
 			a.partialBytesAcked = 0
 			a.log.Debugf("[%s] exit fast-recovery (RTO)", a.name)
